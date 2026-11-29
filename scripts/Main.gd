@@ -195,6 +195,7 @@ var _automated_turn_resolution_depth: int = 0
 var _automated_turn_visual_flush_pending: bool = false
 var _skip_to_end_visual_flush_pending: bool = false
 var _global_background_backdrop_seed: int = -1
+var _global_background_backdrop_freeplay: bool = false
 var _construction_build_mode_enabled: bool = false
 var _boss_clash_preview_queue: Array[Dictionary] = []
 var _boss_clash_preview_running: bool = false
@@ -2663,6 +2664,9 @@ func _restore_browser_saved_game(payload: Dictionary) -> void:
 			if ui_bridge != null:
 				ui_bridge.ui_set_status("Invalid Freeplay geography in saved game.")
 			return
+	# A save may have different expansion geography even with the same seed.
+	if freeplay_enabled or loading_freeplay:
+		_clear_global_background_backdrop()
 	freeplay_enabled = loading_freeplay
 	_freeplay_anchor_cache.clear()
 	_freeplay_pending_expansions.clear()
@@ -2829,6 +2833,7 @@ func _begin_freeplay() -> void:
 	_freeplay_anchor_cache.clear()
 	_freeplay_pending_expansions.clear()
 	_freeplay_half_extents = LevelConfig.GRAND_MAP_HALF_EXTENTS
+	_clear_global_background_backdrop()
 	_begin_current_campaign_level()
 	if ui_bridge != null:
 		ui_bridge.ui_refresh_header()
@@ -2917,6 +2922,8 @@ func commit_freeplay_expansions() -> Array[String]:
 		province_system.invalidate_persistence_index_cache()
 		level_flow._invalidate_grand_map_snapshot()
 		lines.append("Map %d created at %s; two bosses arrive on turn %d." % [freeplay_regions.size(), province_system.get_province_display_name(source_id, source), turn_number + 10])
+	# The cached backdrop updates only when Freeplay geography changes.
+	_ensure_global_background_backdrop()
 	return lines
 
 
@@ -3163,6 +3170,8 @@ func _clear_global_background_backdrop() -> void:
 		return
 	var existing: Node = parent.get_node_or_null(GLOBAL_BACKGROUND_BACKDROP_NAME)
 	if existing != null and is_instance_valid(existing):
+		# Detach before recreating the named layer in this same frame.
+		parent.remove_child(existing)
 		existing.queue_free()
 	_global_background_backdrop_seed = -1
 
@@ -3171,9 +3180,11 @@ func _ensure_global_background_backdrop() -> void:
 	var parent: Node2D = _get_global_background_backdrop_parent()
 	if parent == null or not is_instance_valid(parent):
 		return
-	if _global_background_backdrop_seed == map_seed:
-		var existing: Node = parent.get_node_or_null(GLOBAL_BACKGROUND_BACKDROP_NAME)
+	if _global_background_backdrop_seed == map_seed and _global_background_backdrop_freeplay == freeplay_enabled:
+		var existing: Node2D = parent.get_node_or_null(GLOBAL_BACKGROUND_BACKDROP_NAME) as Node2D
 		if existing != null and is_instance_valid(existing):
+			if freeplay_enabled:
+				_refresh_freeplay_background(existing)
 			return
 	_clear_global_background_backdrop()
 
@@ -3187,6 +3198,7 @@ func _ensure_global_background_backdrop() -> void:
 	layer.z_index = LevelConfig.VISUAL_LAYER_SAND - 30
 	parent.add_child(layer)
 	_global_background_backdrop_seed = map_seed
+	_global_background_backdrop_freeplay = freeplay_enabled
 
 	var background_rng: RandomNumberGenerator = LevelConfig.make_resort_sand_tile_rng(map_seed, "global_background")
 	var half_extents: Vector2 = LevelConfig.GRAND_MAP_HALF_EXTENTS
@@ -3198,17 +3210,30 @@ func _ensure_global_background_backdrop() -> void:
 		float(background_texture.get_height()) * background_scale
 	)
 
-	_add_global_background_side_mattes(layer, half_extents, background_rendered_size)
-
-	var background_sprite := Sprite2D.new()
-	background_sprite.name = "BackgroundBase"
-	background_sprite.texture = background_texture
-	background_sprite.centered = true
-	background_sprite.position = Vector2.ZERO
-	background_sprite.scale = Vector2.ONE * background_scale
-	background_sprite.z_as_relative = false
-	background_sprite.z_index = LevelConfig.VISUAL_LAYER_SAND - 30
-	layer.add_child(background_sprite)
+	if freeplay_enabled:
+		# One repeated textured quad, regardless of the size of the world.
+		# Anchor UVs at the original centered sprite and never change their
+		# scale as maps are added. Mirrored repeat avoids hard tile seams.
+		var base := Polygon2D.new()
+		base.name = "BackgroundBase"
+		base.texture = background_texture
+		base.texture_repeat = CanvasItem.TEXTURE_REPEAT_MIRROR
+		base.z_as_relative = false
+		base.z_index = LevelConfig.VISUAL_LAYER_SAND - 30
+		layer.add_child(base)
+		layer.set_meta("freeplay_base_scale", background_scale)
+		layer.set_meta("freeplay_rendered_size", background_rendered_size)
+	else:
+		_add_global_background_side_mattes(layer, half_extents, background_rendered_size)
+		var background_sprite := Sprite2D.new()
+		background_sprite.name = "BackgroundBase"
+		background_sprite.texture = background_texture
+		background_sprite.centered = true
+		background_sprite.position = Vector2.ZERO
+		background_sprite.scale = Vector2.ONE * background_scale
+		background_sprite.z_as_relative = false
+		background_sprite.z_index = LevelConfig.VISUAL_LAYER_SAND - 30
+		layer.add_child(background_sprite)
 
 	_add_random_background_sprite_layer(
 		layer,
@@ -3236,6 +3261,65 @@ func _ensure_global_background_backdrop() -> void:
 		LevelConfig.GRAND_MAP_BACKGROUND_ACCENT_OPACITY,
 		LevelConfig.VISUAL_LAYER_SAND - 10
 	)
+	if freeplay_enabled:
+		_refresh_freeplay_background(layer)
+
+
+# Freeplay background geometry is visual only: the base spans the world
+# bounds with camera padding; decorations are generated only for occupied
+# map-sized grid cells. Existing art is never rescaled or randomized.
+func _refresh_freeplay_background(layer: Node2D) -> void:
+	var base: Polygon2D = layer.get_node_or_null("BackgroundBase") as Polygon2D
+	if base == null or base.texture == null:
+		return
+	var world_half: Vector2 = freeplay_world_half_extents()
+	var region_count: int = freeplay_regions.size()
+	if layer.get_meta("freeplay_background_half", Vector2.ZERO) == world_half and int(layer.get_meta("freeplay_background_regions", -1)) == region_count:
+		return
+	var padding: float = maxf(LevelConfig.GRAND_MAP_WALL_SAFETY_BUFFER * 2.0, maxf(world_half.x, world_half.y) * 0.1)
+	var half: Vector2 = world_half + Vector2.ONE * padding
+	var scale_value: float = float(layer.get_meta("freeplay_base_scale", 1.0))
+	var texture_half: Vector2 = base.texture.get_size() * 0.5
+	var corners := PackedVector2Array([Vector2(-half.x,-half.y),Vector2(half.x,-half.y),Vector2(half.x,half.y),Vector2(-half.x,half.y)])
+	var uv := PackedVector2Array()
+	for point in corners:
+		uv.append(point / scale_value + texture_half)
+	base.polygon = corners
+	base.uv = uv
+	var original_half: Vector2 = LevelConfig.GRAND_MAP_HALF_EXTENTS
+	var cell_size: Vector2 = original_half * 2.0
+	var needed: Dictionary = {}
+	for region in freeplay_regions:
+		for coast in region.get("coasts", []):
+			var rect: Rect2 = FreeplayWorld.bounds(coast)
+			var first := Vector2i(floori((rect.position.x + original_half.x) / cell_size.x), floori((rect.position.y + original_half.y) / cell_size.y))
+			var last := Vector2i(floori((rect.end.x + original_half.x) / cell_size.x), floori((rect.end.y + original_half.y) / cell_size.y))
+			for y in range(first.y, last.y + 1):
+				for x in range(first.x, last.x + 1):
+					if x != 0 or y != 0:
+						needed[Vector2i(x,y)] = true
+	var existing_cells: Dictionary = layer.get_meta("freeplay_decor_cells", {})
+	var rendered_size: Vector2 = layer.get_meta("freeplay_rendered_size", cell_size)
+	var medium_textures: Array[Texture2D] = []
+	var accent_textures: Array[Texture2D] = []
+	for cell in needed:
+		if existing_cells.has(cell):
+			continue
+		if medium_textures.is_empty():
+			medium_textures = _load_texture_list(LevelConfig.GRAND_MAP_BACKGROUND_MEDIUM_SPRITE_PATHS)
+		if accent_textures.is_empty():
+			accent_textures = _load_texture_list(LevelConfig.GRAND_MAP_BACKGROUND_ACCENT_SPRITE_PATHS)
+		var decor := Node2D.new()
+		decor.name = "FreeplayDecor_%d_%d" % [cell.x, cell.y]
+		decor.position = Vector2(cell) * cell_size
+		layer.add_child(decor)
+		var rng: RandomNumberGenerator = LevelConfig.make_resort_sand_tile_rng(map_seed, "freeplay_background_%d_%d" % [cell.x,cell.y])
+		_add_random_background_sprite_layer(decor, "BackgroundMedium", medium_textures, rng, original_half, rendered_size, LevelConfig.GRAND_MAP_BACKGROUND_MEDIUM_DENSITY_PER_MAP, LevelConfig.GRAND_MAP_BACKGROUND_MEDIUM_SIZE_RATIO, LevelConfig.GRAND_MAP_BACKGROUND_MEDIUM_SCALE_VARIATION, LevelConfig.GRAND_MAP_BACKGROUND_MEDIUM_OPACITY, LevelConfig.VISUAL_LAYER_SAND - 20)
+		_add_random_background_sprite_layer(decor, "BackgroundAccent", accent_textures, rng, original_half, rendered_size, LevelConfig.GRAND_MAP_BACKGROUND_ACCENT_DENSITY_PER_MAP, LevelConfig.GRAND_MAP_BACKGROUND_ACCENT_SIZE_RATIO, LevelConfig.GRAND_MAP_BACKGROUND_ACCENT_SCALE_VARIATION, LevelConfig.GRAND_MAP_BACKGROUND_ACCENT_OPACITY, LevelConfig.VISUAL_LAYER_SAND - 10)
+		existing_cells[cell] = true
+	layer.set_meta("freeplay_decor_cells", existing_cells)
+	layer.set_meta("freeplay_background_half", world_half)
+	layer.set_meta("freeplay_background_regions", region_count)
 
 
 func _add_global_background_side_mattes(parent: Node2D, half_extents: Vector2, background_rendered_size: Vector2) -> void:
