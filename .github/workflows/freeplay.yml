@@ -20,6 +20,10 @@ jobs:
           set -o pipefail
           godot --headless --path . --editor --import 2>&1 | tee import.log
           if grep -E 'SCRIPT ERROR|Parse Error|Compile Error' import.log; then exit 1; fi
+          godot --headless --path . --check-only --script res://scripts/FreeplayWorld.gd 2>&1 | tee world-check.log
+          if grep -E 'SCRIPT ERROR|Parse Error|Compile Error' world-check.log; then exit 1; fi
+          godot --headless --path . --check-only --script res://scripts/FreeplayRegression.gd 2>&1 | tee regression-check.log
+          if grep -E 'SCRIPT ERROR|Parse Error|Compile Error' regression-check.log; then exit 1; fi
       - name: Freeplay geometry, Miral expansion and serialization regression
         shell: bash
         run: |
@@ -45,6 +49,10 @@ jobs:
           set -o pipefail
           godot --headless --path . --editor --import 2>&1 | tee import.log
           if grep -E 'SCRIPT ERROR|Parse Error|Compile Error' import.log; then exit 1; fi
+          godot --headless --path . --check-only --script res://scripts/FreeplayWorld.gd 2>&1 | tee world-check.log
+          if grep -E 'SCRIPT ERROR|Parse Error|Compile Error' world-check.log; then exit 1; fi
+          godot --headless --path . --check-only --script res://scripts/FreeplayRegression.gd 2>&1 | tee regression-check.log
+          if grep -E 'SCRIPT ERROR|Parse Error|Compile Error' regression-check.log; then exit 1; fi
       - name: Generated expansions (10 starting seeds, two frontiers each)
         shell: bash
         run: |
