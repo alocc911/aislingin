@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: barichello/godot-ci:4.7.2
-    timeout-minutes: 25
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Import and validate scripts
@@ -20,10 +20,40 @@ jobs:
           set -o pipefail
           godot --headless --path . --editor --import 2>&1 | tee import.log
           if grep -E 'SCRIPT ERROR|Parse Error|Compile Error' import.log; then exit 1; fi
-      - name: Freeplay geometry and serialization regression
+      - name: Freeplay geometry, Miral expansion and serialization regression
         shell: bash
         run: |
           set -o pipefail
           godot --headless --path . --script res://scripts/FreeplayRegression.gd 2>&1 | tee freeplay.log
           if grep -E 'SCRIPT ERROR|Parse Error|Compile Error|FREEPLAY_TEST_FAIL' freeplay.log; then exit 1; fi
           grep -q FREEPLAY_TEST_PASS freeplay.log
+
+  generated-expansion-seeds:
+    runs-on: ubuntu-latest
+    container:
+      image: barichello/godot-ci:4.7.2
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        seed_start: [1, 11, 21, 31, 41, 51, 61, 71, 81, 91]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Import and validate scripts
+        shell: bash
+        run: |
+          set -o pipefail
+          godot --headless --path . --editor --import 2>&1 | tee import.log
+          if grep -E 'SCRIPT ERROR|Parse Error|Compile Error' import.log; then exit 1; fi
+      - name: Generated expansions (10 starting seeds, two frontiers each)
+        shell: bash
+        run: |
+          set -o pipefail
+          godot --headless --path . --script res://scripts/FreeplayRegression.gd -- --seed-start=${{ matrix.seed_start }} --seed-count=10 2>&1 | tee freeplay.log
+          if grep -E 'SCRIPT ERROR|Parse Error|Compile Error|FREEPLAY_TEST_FAIL' freeplay.log; then exit 1; fi
+          grep -q FREEPLAY_TEST_PASS freeplay.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: expansion-seeds-${{ matrix.seed_start }}
+          path: freeplay.log
