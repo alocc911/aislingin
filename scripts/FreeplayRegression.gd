@@ -39,6 +39,153 @@ func _run() -> void:
 	_check(World.validate_regions(regions,states),"valid region data")
 	_check(World.validate_regions(bytes_to_var(var_to_bytes(regions)),states),"save geometry round trip")
 	_check(not World.validate_regions(regions,[{"id":0,"neighbors":[99]}]),"dangling adjacency rejected")
+	_test_hole_crop()
+	_test_gate_selection()
+	var seed_start: int = 0
+	var seed_count: int = 0
+	for arg in OS.get_cmdline_user_args():
+		if arg.begins_with("--seed-start="):
+			seed_start = int(arg.trim_prefix("--seed-start="))
+		elif arg.begins_with("--seed-count="):
+			seed_count = int(arg.trim_prefix("--seed-count="))
+	if seed_count > 0:
+		for seed_value in range(seed_start, seed_start + seed_count):
+			_test_generated_seed(seed_value)
+	else:
+		_test_miral()
 	if failures == 0:
 		print("FREEPLAY_TEST_PASS")
 	quit(0 if failures == 0 else 1)
+
+func _test_hole_crop() -> void:
+	var outer := _rect(0, 0, 1000, 1000)
+	var hole := _rect(200, 200, 200, 200)
+	# Same winding intentionally: matches the problematic old-save case.
+	var rings: Array = World.oriented_coasts([outer, hole])
+	_check(rings.size() == 2 and World.area(rings[1]) < 0.0, "nested hole normalized without changing coordinates")
+	var cropped: Dictionary = World.crop_coasts([outer, hole], [_rect(-100, -100, 200, 1200)])
+	_check(cropped.get("ok", false), "multi-ring map accepted")
+	if cropped.get("ok", false):
+		_check(cropped["coasts"].size() == 2, "interior hole retained")
+		_check(is_equal_approx(World.net_area(cropped["coasts"]), 860000.0), "exact cropped net area with hole")
+	var notch: Dictionary = World.crop_coasts([outer, hole], [_rect(-100, -100, 350, 1200)])
+	_check(notch.get("ok", false), "cut crossing a hole produces notch")
+	if notch.get("ok", false):
+		_check(notch["coasts"].size() == 1, "opened hole is not a detached ring")
+		_check(is_equal_approx(World.net_area(notch["coasts"]), 720000.0), "exact cropped net area with notch")
+
+func _test_gate_selection() -> void:
+	var source: Dictionary = {"id": 19, "polygon": _rect(-1000, 0, 1000, 1000)}
+	var candidate: Dictionary = {"provinces": [
+		{"id": 0, "polygon": _rect(0, 0, 1000, 650)},
+		{"id": 1, "polygon": _rect(0, 650, 1000, 350)}
+	]}
+	var contacts: Array = [{"a": Vector2(0, 0), "b": Vector2(0, 1000), "outward": Vector2.RIGHT}]
+	var passage: Dictionary = World.select_gate(contacts, candidate, source, Vector2.ZERO, [])
+	_check(not passage.is_empty(), "choose one valid opening despite contact with multiple provinces")
+	if not passage.is_empty():
+		_check(int(passage["entry"]) == 0, "single entrance province")
+		for gate in passage["gates"]:
+			_check(Vector2(gate["b"]).y <= 650.0, "other entry remains closed")
+		var closed: Array = World.closed_segments(Vector2(0, 0), Vector2(0, 1000), passage["gates"])
+		_check(not closed.is_empty() and Vector2(closed[-1]["b"]).y == 1000.0, "remaining contact still walled")
+	var unavailable: Dictionary = World.select_gate(contacts, candidate, source, Vector2.ZERO, [{"a": Vector2(0, 0), "b": Vector2(0, 1000)}])
+	_check(unavailable.is_empty(), "cannot reuse an existing opening")
+
+func _initial_region(generator: LevelGenerator, seed_value: int) -> Dictionary:
+	var generated: Dictionary = generator.build_freeplay_candidate(seed_value, 1)
+	if not generated.get("accepted", false):
+		_check(false, "initial map generation seed %d" % seed_value)
+		return {}
+	return World.pack_region(generated["layout"], generator, 0, 1)
+
+func _frontier_ids(regions: Array, region: Dictionary) -> Array[int]:
+	var ids: Array[int] = []
+	for id in region["province_ids"]:
+		if not World.anchors(regions, int(id)).is_empty():
+			ids.append(int(id))
+	return ids
+
+func _assert_placement(generator: LevelGenerator, regions: Array, source_id: int, seed_value: int, turn: int) -> Dictionary:
+	var first_id: int = 0
+	for region in regions:
+		for id in region["province_ids"]:
+			first_id = maxi(first_id, int(id) + 1)
+	var old_bytes: PackedByteArray = var_to_bytes(regions)
+	var diagnostics: Dictionary = {}
+	var result: Dictionary = World.find_placement(generator, regions, source_id, seed_value, 1, turn, first_id, diagnostics)
+	var label: String = "seed %d source %d turn %d" % [seed_value, source_id, turn]
+	_check(var_to_bytes(regions) == old_bytes, label + " leaves established geography byte-for-byte unchanged")
+	_check(not result.is_empty(), label + " expands; rejections=" + JSON.stringify(diagnostics))
+	if result.is_empty():
+		return {}
+	_check(int(result["created_turn"]) == turn and not result["bosses_spawned"], label + " regional boss schedule retained")
+	_check(int(result["source_id"]) == source_id, label + " correct source")
+	var entry: int = int(result["entry_id"])
+	var outside_links: int = 0
+	for p in result["provinces"]:
+		_check(int(p["id"]) >= first_id, label + " globally unique id")
+		for neighbor in p["neighbors"]:
+			if int(neighbor) < first_id:
+				outside_links += 1
+				_check(int(neighbor) == source_id and int(p["id"]) == entry, label + " only intended strategic connection")
+	_check(outside_links == 1, label + " exactly one external neighbor")
+	for old_region in regions:
+		for old_coast in World.oriented_coasts(old_region["coasts"]):
+			if World.area(old_coast) <= 0.0:
+				continue
+			for new_coast in result["coasts"]:
+				if World.area(new_coast) <= 0.0:
+					continue
+				var overlap: float = 0.0
+				for intersection in Geometry2D.intersect_polygons(old_coast, new_coast):
+					overlap += absf(World.area(intersection))
+				_check(overlap < 10.0, label + " no overlapping region interiors")
+	_check(float(result["gate_length"]) >= World.MIN_GATE_LENGTH, label + " valid gate width")
+	var world: Array = regions.duplicate(true)
+	var source: Dictionary = World.find_province(world, source_id)
+	source["neighbors"].append(entry)
+	world.append(result)
+	var states: Array = []
+	for region in world:
+		states.append_array(region["provinces"])
+	_check(World.validate_regions(bytes_to_var(var_to_bytes(world)), states), label + " expanded world save round trip")
+	print("FREEPLAY_EXPANSION_PASS: %s provinces=%d gate=%.1f" % [label, result["province_ids"].size(), float(result["gate_length"])])
+	return result
+
+func _test_miral() -> void:
+	var generator := LevelGenerator.new()
+	var initial: Dictionary = _initial_region(generator, 1886207526)
+	if initial.is_empty():
+		return
+	var regions: Array = [initial]
+	var source: Dictionary = World.find_province(regions, 19)
+	_check(source.get("province_name", "") == "Miral", "recreated original Miral province from supplied save seed")
+	if source.is_empty():
+		return
+	_assert_placement(generator, regions, 19, 1886207526, 21)
+	var turn22: Dictionary = _assert_placement(generator, regions, 19, 1886207526, 22)
+	if turn22.is_empty():
+		return
+	var expanded: Array = regions.duplicate(true)
+	var expanded_source: Dictionary = World.find_province(expanded, 19)
+	expanded_source["neighbors"].append(int(turn22["entry_id"]))
+	expanded.append(turn22)
+	var frontier: Array[int] = _frontier_ids(expanded, turn22)
+	_check(not frontier.is_empty(), "new region has usable exterior frontiers")
+	if not frontier.is_empty():
+		_assert_placement(generator, expanded, frontier[floori(float(frontier.size()) / 2.0)], 1886207526, 32)
+
+func _test_generated_seed(seed_value: int) -> void:
+	var generator := LevelGenerator.new()
+	var initial: Dictionary = _initial_region(generator, seed_value)
+	if initial.is_empty():
+		return
+	var regions: Array = [initial]
+	var frontier: Array[int] = _frontier_ids(regions, initial)
+	_check(not frontier.is_empty(), "generated map has usable exterior frontiers seed %d" % seed_value)
+	if frontier.is_empty():
+		return
+	_assert_placement(generator, regions, frontier[0], seed_value, 22)
+	if frontier.size() > 1:
+		_assert_placement(generator, regions, frontier[floori(float(frontier.size()) / 2.0)], seed_value, 22)
