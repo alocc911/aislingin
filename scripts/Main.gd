@@ -2079,6 +2079,9 @@ func _is_skip_to_end_running() -> bool:
 
 
 func _can_show_skip_to_end_button() -> bool:
+	# Freeplay has no end to skip to. Keep ordinary rest/turn controls.
+	if freeplay_enabled:
+		return false
 	if _current_phase != LevelConfig.PHASE_GRAND_MAP:
 		return false
 	if state == GameState.GAME_OVER:
@@ -2531,7 +2534,9 @@ func _browser_save_is_available() -> bool:
 func _build_browser_save_payload() -> Dictionary:
 	return {
 		"format": "SunnySlopesGame",
-		"version": 3,
+		"version": 4,
+		"freeplay": freeplay_enabled,
+		"freeplay_regions": freeplay_regions.duplicate(true),
 		"wind_control_decrease": wind_control_decrease_mode,
 		"map_seed": map_seed,
 		"level_index": level_index,
@@ -2646,6 +2651,13 @@ func _restore_browser_saved_game(payload: Dictionary) -> void:
 	var campaign: Dictionary = payload.get("campaign", {})
 	var upgrades: Array = payload.get("upgrades", [])
 	var permanent_upgrades: Array = payload.get("permanent_upgrades", [])
+	freeplay_enabled = bool(payload.get("freeplay", false))
+	freeplay_regions.clear()
+	if freeplay_enabled:
+		for region_any in payload.get("freeplay_regions", []):
+			if region_any is Dictionary:
+				freeplay_regions.append(region_any.duplicate(true))
+	RunConfig.set_mode(RunConfig.MODE_FREEPLAY if freeplay_enabled else RunConfig.MODE_NORMAL)
 	# Generate exactly the original geography before overlaying authoritative state.
 	_prepare_for_campaign_transition()
 	map_seed = int(payload.get("map_seed", map_seed))
@@ -2758,6 +2770,9 @@ func _start_first_run_tutorial_if_needed() -> void:
 
 
 func _begin_opening_game_flow() -> void:
+	if RunConfig.selected_mode == RunConfig.MODE_FREEPLAY:
+		_begin_freeplay()
+		return
 	# A direct level-testing request must bypass the optional first-run tutorial.
 	var requested_level: int = clampi(int(RunConfig.starting_campaign_level), 1, 10)
 	if requested_level <= 1 and _try_start_opening_gameplay_tutorial():
@@ -2769,6 +2784,43 @@ func _begin_opening_game_flow() -> void:
 		campaign_total_cleared_levels = requested_level - 1
 		_rebuild_campaign_runtime_scalars()
 	_show_campaign_level_mode_prompt("", true)
+
+
+var freeplay_enabled: bool = false
+var freeplay_regions: Array[Dictionary] = []
+
+
+func _begin_freeplay() -> void:
+	freeplay_enabled = true
+	freeplay_regions.clear()
+	RunConfig.starting_campaign_level = 1
+	campaign_level_progress = 2
+	campaign_total_cleared_levels = 1
+	_rebuild_campaign_runtime_scalars()
+	_begin_current_campaign_level()
+	var ids: Array[int] = []
+	for province in _province_persistence:
+		ids.append(int(province.get("id", -1)))
+	if not ids.is_empty():
+		freeplay_regions.append({"id": 0, "seed": map_seed, "created_turn": 1, "province_ids": ids, "bosses_spawned": false})
+	if ui_bridge != null:
+		ui_bridge.ui_refresh_header()
+		ui_bridge.ui_set_status("Freeplay — Turn 1. Two bosses arrive on Turn 11.")
+
+
+func _resolve_freeplay_boss_arrivals() -> Array[String]:
+	var lines: Array[String] = []
+	if level_flow == null or boss_system == null:
+		return lines
+	for region in freeplay_regions:
+		if bool(region.get("bosses_spawned", false)) or turn_number < int(region.get("created_turn", 1)) + 10:
+			continue
+		var ids: Array = region.get("province_ids", [])
+		var result: Dictionary = level_flow._spawn_live_boss_on_current_map(ids, int(region.get("created_turn", 1)))
+		if bool(result.get("spawned", false)) and int(result.get("boss_count", 0)) == 2:
+			region["bosses_spawned"] = true
+			lines.append(level_flow._build_boss_spawn_status_text(result))
+	return lines
 
 
 func _try_start_opening_gameplay_tutorial() -> bool:
@@ -4034,6 +4086,8 @@ func _on_retry_level_pressed() -> void:
 
 
 func _on_load_seed_requested(new_seed: int) -> void:
+	if freeplay_enabled:
+		return # A single-seed reset cannot represent a growing Freeplay world.
 	if is_paused:
 		return
 
@@ -4505,6 +4559,8 @@ func _count_total_provinces() -> int:
 
 
 func _has_met_campaign_conquest_victory_condition() -> bool:
+	if freeplay_enabled:
+		return false
 	# A fully conquered map still wins. Otherwise the player must control at
 	# least 80% of provinces, and every remaining province must be a rebel.
 	# This single check is shared by normal turns and Skip to End.
@@ -4758,6 +4814,8 @@ func _spawn_bosses_for_current_campaign_level() -> String:
 
 
 func _should_spawn_bosses_for_current_turn(require_grand_map_state: bool = true) -> bool:
+	if freeplay_enabled:
+		return false # Per-region schedule is authoritative.
 	if _campaign_transition_in_progress or _awaiting_campaign_level_mode_choice or _awaiting_pre_level_debug_config_choice:
 		return false
 	if require_grand_map_state:
@@ -4794,6 +4852,8 @@ func _maybe_spawn_bosses_for_current_turn(update_status_text: bool = true) -> vo
 
 
 func _resolve_due_boss_arrivals_at_turn_end() -> Array[String]:
+	if freeplay_enabled:
+		return _resolve_freeplay_boss_arrivals()
 	var status_lines: Array[String] = []
 	if is_opening_gameplay_tutorial_active():
 		return status_lines # No bosses in the standalone teaching scenario.
@@ -4861,8 +4921,9 @@ func _begin_current_campaign_level(summary_text: String = "") -> void:
 		ui_bridge.sync_ui_button_states()
 
 	_campaign_transition_in_progress = false
-	_maybe_show_pre_level_story_cutscene()
-	_maybe_spawn_bosses_for_current_turn(true)
+	if not freeplay_enabled:
+		_maybe_show_pre_level_story_cutscene()
+		_maybe_spawn_bosses_for_current_turn(true)
 
 
 

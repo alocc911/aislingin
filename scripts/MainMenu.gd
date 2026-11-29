@@ -62,7 +62,20 @@ func _ready() -> void:
 	_apply_mode_to_ui(_editing_mode)
 	_apply_boss_debug_settings_to_ui()
 	hit_box_visual_display_check.button_pressed = _editing_show_hit_box_visual_display
+	var freeplay_button := Button.new()
+	freeplay_button.text = "Freeplay (development preview)"
+	freeplay_button.pressed.connect(_on_freeplay_pressed)
+	main_menu.add_child(freeplay_button)
 	show_main_menu()
+
+func _on_freeplay_pressed() -> void:
+	RunConfig.starting_campaign_level = 2
+	RunConfig.pending_loaded_game_payload = {}
+	RunConfig.launch_tutorial_next_run = false
+	RunConfig.set_mode(RunConfig.MODE_FREEPLAY)
+	RunConfig.developer_tools_enabled = _saved_developer_tools
+	RunConfig.show_auto_battle_visuals = _saved_auto_battles
+	get_tree().change_scene_to_file("res://scenes/main.tscn")
 
 func _on_start_pressed(force_tutorial: bool = false) -> void:
 	RunConfig.starting_campaign_level = 1 if force_tutorial else clampi(start_level_select.get_selected_id(), 1, 10)
@@ -138,7 +151,7 @@ func _try_load_menu_save(buffer: PackedByteArray) -> void:
 		return
 	RunConfig.pending_loaded_game_payload = payload
 	RunConfig.launch_tutorial_next_run = false
-	RunConfig.set_mode(MODE_NORMAL)
+	RunConfig.set_mode(RunConfig.MODE_FREEPLAY if bool(payload.get("freeplay", false)) else MODE_NORMAL)
 	get_tree().change_scene_to_file("res://scenes/main.tscn")
 
 

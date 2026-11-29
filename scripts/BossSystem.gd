@@ -188,6 +188,8 @@ func _upgrade_single_boss_state(boss_state: Dictionary) -> Dictionary:
 		int(boss_state.get("home_province_id", -1)),
 		_as_int_array(boss_state.get("initial_conquered_province_ids", []))
 	)
+	if boss_state.has("freeplay_creation_turn"):
+		upgraded["freeplay_creation_turn"] = int(boss_state["freeplay_creation_turn"])
 	upgraded["active"] = bool(boss_state.get("active", false))
 	upgraded["dead"] = bool(boss_state.get("dead", false))
 	upgraded["is_friendly_boss"] = bool(boss_state.get("is_friendly_boss", false))
@@ -615,6 +617,8 @@ func activate_multiple_bosses(spawn_entries: Array[Dictionary]) -> Dictionary:
 		var home_province_id: int = int(entry.get("home_province_id", -1))
 		var conquered_ids: Array[int] = _as_int_array(entry.get("conquered_province_ids", []))
 		var boss_state: Dictionary = _make_default_single_boss_state(boss_id, faction_id, home_province_id, conquered_ids)
+		if entry.has("freeplay_creation_turn"):
+			boss_state["freeplay_creation_turn"] = int(entry["freeplay_creation_turn"])
 		boss_state["active"] = true
 		boss_state["dead"] = false
 		boss_state["is_friendly_boss"] = bool(entry.get("is_friendly_boss", false))
@@ -649,6 +653,8 @@ func append_bosses(spawn_entries: Array[Dictionary]) -> Dictionary:
 		var home_province_id: int = int(entry.get("home_province_id", -1))
 		var conquered_ids: Array[int] = _as_int_array(entry.get("conquered_province_ids", []))
 		var boss_state: Dictionary = _make_default_single_boss_state(boss_id, faction_id, home_province_id, conquered_ids)
+		if entry.has("freeplay_creation_turn"):
+			boss_state["freeplay_creation_turn"] = int(entry["freeplay_creation_turn"])
 		boss_state["active"] = true
 		boss_state["dead"] = false
 		boss_state["is_friendly_boss"] = bool(entry.get("is_friendly_boss", false))
@@ -878,6 +884,10 @@ func get_required_hits_for_part(part_name: String, boss_id: int = -1) -> int:
 		_:
 			return 0
 	var resolved_hits: int = base_hits + _get_campaign_extra_hits_for_part(normalized_part_name)
+	var region_boss: Dictionary = get_boss_state(resolved_boss_id)
+	if region_boss.has("freeplay_creation_turn"):
+		# Provisional monotonic scaling: +1 HP per part per ten elapsed turns.
+		resolved_hits += maxi(0, int((int(region_boss["freeplay_creation_turn"]) - 1) / 10.0))
 	if _main != null and _main.has_method("_get_boss_debug_required_hits_override"):
 		var override_hits_any: Variant = _main.call("_get_boss_debug_required_hits_override", normalized_part_name, resolved_boss_id)
 		if override_hits_any is int:
