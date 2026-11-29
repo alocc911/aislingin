@@ -387,7 +387,11 @@ func _record_grand_map_diagnostic_event(event: String, details: Dictionary = {})
 	_grand_map_diagnostic_attempt["events"] = events
 
 
-func _generate_grand_map(map_seed: int, level_index: int, zones_root: Node2D, obstacles_root: Node2D, pins_root: Node2D, provinces_root: Node2D, _gen_rng: RandomNumberGenerator) -> Dictionary:
+func build_freeplay_candidate(map_seed: int, level_index: int, province_target: int = 0) -> Dictionary:
+	return _generate_grand_map(map_seed, level_index, null, null, null, null, RNG.make_gen_rng(map_seed), false, province_target)
+
+
+func _generate_grand_map(map_seed: int, level_index: int, zones_root: Node2D, obstacles_root: Node2D, pins_root: Node2D, provinces_root: Node2D, _gen_rng: RandomNumberGenerator, instantiate: bool = true, province_target: int = 0) -> Dictionary:
 	var playable_half: Vector2 = LevelConfig.GRAND_MAP_PLAYABLE_HALF_EXTENTS
 	_grand_map_diagnostic_snapshot.clear()
 	_grand_map_diagnostic_attempts.clear()
@@ -407,7 +411,7 @@ func _generate_grand_map(map_seed: int, level_index: int, zones_root: Node2D, ob
 			"events": [],
 			"union_traces": []
 		}
-		var candidate_data: Dictionary = _generate_template_grand_map_data(playable_half, attempt_rng, attempt_seed, level_index)
+		var candidate_data: Dictionary = _generate_template_grand_map_data(playable_half, attempt_rng, attempt_seed, level_index, province_target)
 		var candidate_provinces: Array = candidate_data.get("provinces", [])
 		var candidate_coastline: Dictionary = candidate_data.get("coastline_data", {})
 		_grand_map_diagnostic_attempt["provinces"] = MapDiagnostics.province_data(candidate_provinces)
@@ -468,7 +472,8 @@ func _generate_grand_map(map_seed: int, level_index: int, zones_root: Node2D, ob
 	# Keep canonical geometry only for INSIDE province borders and gameplay hits.
 	layout["grand_map_coastline_loops"] = grand_data.get("coastline_data", {}).get("loops", [])
 
-	_instance_layout(layout, zones_root, obstacles_root, pins_root, provinces_root)
+	if instantiate:
+		_instance_layout(layout, zones_root, obstacles_root, pins_root, provinces_root)
 	_grand_map_diagnostic_snapshot = {
 		"schema_version": 1,
 		"requested_seed": map_seed,
@@ -492,6 +497,7 @@ func _generate_grand_map(map_seed: int, level_index: int, zones_root: Node2D, ob
 		"level": level_index,
 		"phase": LevelConfig.PHASE_GRAND_MAP,
 		"grand_map": true,
+		"layout": {} if instantiate else layout,
 		"template_id": layout.get("grand_map_template_id", ""),
 		"strategic_geography": layout.get("strategic_geography", {})
 	}
@@ -1297,7 +1303,7 @@ func _generate_provinces(playable_half: Vector2, gen_rng: RandomNumberGenerator)
 
 
 
-func _generate_template_grand_map_data(playable_half: Vector2, gen_rng: RandomNumberGenerator, map_seed: int = 1, level_index: int = 1) -> Dictionary:
+func _generate_template_grand_map_data(playable_half: Vector2, gen_rng: RandomNumberGenerator, map_seed: int = 1, level_index: int = 1, province_target: int = 0) -> Dictionary:
 	var grid_cols: int = maxi(30, int(round(float(LevelConfig.GRAND_MAP_LAND_GRID_COLS) * 1.35)))
 	var grid_rows: int = maxi(42, int(round(float(LevelConfig.GRAND_MAP_LAND_GRID_ROWS) * 1.35)))
 	var template_ids: Array[String] = LevelConfig.GRAND_MAP_TEMPLATE_IDS
@@ -1358,6 +1364,8 @@ func _generate_template_grand_map_data(playable_half: Vector2, gen_rng: RandomNu
 	var base: int = int(multiplier * LevelConfig.GRAND_MAP_PROVINCES_PER_MULTIPLIER)
 	var var_count: int = LevelConfig.GRAND_MAP_PROVINCE_VARIATION
 	var target_count: int = clampi(base + gen_rng.randi_range(-var_count, var_count), 24, 36)
+	if province_target > 0:
+		target_count = maxi(target_count, province_target)
 	var max_reasonable: int = maxi(12, land_cells.size() / 18)
 	var province_count: int = mini(target_count, max_reasonable)
 
@@ -5473,7 +5481,8 @@ func _instance_layout(layout: Dictionary, zones_root: Node2D, obstacles_root: No
 
 			_add_province_counts_display(province_node, poly, province_id, troops, buildings, invading_troops, ptype, faction_id, is_target, gold_production, free_buildings, building_capacity, engagement_map_type, is_boss_home, province_name)
 
-		_spawn_grand_map_outer_barrier(obstacles_root, province_data, layout.get("grand_map_coastline_loops", []))
+		if not bool(layout.get("freeplay_skip_outer_barrier", false)):
+			_spawn_grand_map_outer_barrier(obstacles_root, province_data, layout.get("grand_map_coastline_loops", []))
 
 
 func spawn_persistent_caltrops_for_engagement(province_id: int, caltrops: Array, zones_root: Node2D, obstacles_root: Node2D, pins_root: Node2D = null) -> Array[Dictionary]:
