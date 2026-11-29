@@ -2864,28 +2864,15 @@ func queue_freeplay_expansion(province_id: int) -> void:
 		_freeplay_pending_expansions.append(province_id)
 
 
+var _freeplay_expansion_diagnostics: Dictionary = {}
+
+
 func _generate_freeplay_expansion(source_id: int) -> Dictionary:
-	var anchors: Array = FreeplayWorld.anchors(freeplay_regions, source_id)
-	if anchors.is_empty():
-		return {}
 	var first_id: int = 0
 	for province in _province_persistence:
 		first_id = maxi(first_id, int(province["id"]) + 1)
-	var region_id: int = freeplay_regions.size()
-	var difficulty_step: int = maxi(0, floori(float(turn_number - 1) / 10.0))
-	for attempt in range(4):
-		var seed_value: int = maxi(1, int(hash("%d|freeplay|%d|%d|%d|%d" % [map_seed, region_id, source_id, turn_number, attempt])) & 0x7fffffff)
-		var target_count: int = mini(60, 36 + difficulty_step)
-		var generated: Dictionary = generator.build_freeplay_candidate(seed_value, _grand_map_generation_level, target_count)
-		if not bool(generated.get("accepted", false)):
-			continue
-		var candidate: Dictionary = FreeplayWorld.pack_region(generated["layout"], generator, region_id, turn_number)
-		for anchor in anchors:
-			for depth in [250.0, 450.0, 700.0, 1000.0]:
-				var placed: Dictionary = FreeplayWorld.try_place(candidate, freeplay_regions, source_id, anchor, float(depth), first_id)
-				if not placed.is_empty():
-					return placed
-	return {}
+	_freeplay_expansion_diagnostics.clear()
+	return FreeplayWorld.find_placement(generator, freeplay_regions, source_id, map_seed, _grand_map_generation_level, turn_number, first_id, _freeplay_expansion_diagnostics)
 
 
 # Called after the economy loop, never while the province array is being iterated.
@@ -2902,6 +2889,7 @@ func commit_freeplay_expansions() -> Array[String]:
 			continue
 		var source: Dictionary = _province_persistence[index]
 		var region: Dictionary = {}
+		_freeplay_expansion_diagnostics.clear()
 		if province_system.get_relation_to_player_for_province_state(source) == ProvinceSystemScript.RELATION_SELF:
 			region = _generate_freeplay_expansion(source_id)
 		if region.is_empty():
@@ -2909,7 +2897,9 @@ func commit_freeplay_expansions() -> Array[String]:
 			# player's gold. Construction can be attempted at a different site.
 			province_system.remove_typed_building(source, ProvinceSystemScript.BUILDING_EXPANSION, 1)
 			gold_balance += province_system.get_construction_gold_cost({"request_type": "build", "building_type": ProvinceSystemScript.BUILDING_EXPANSION, "tier": 1})
-			lines.append("Expansion at %s could not find a valid passage; gold refunded." % province_system.get_province_display_name(source_id, source))
+			if _freeplay_expansion_diagnostics.is_empty():
+				_freeplay_expansion_diagnostics["source_not_owned"] = 1
+			lines.append("Expansion at %s could not find a valid passage; gold refunded. Rejections: %s" % [province_system.get_province_display_name(source_id, source), JSON.stringify(_freeplay_expansion_diagnostics)])
 			continue
 		var entry_id: int = int(region["entry_id"])
 		var source_neighbors: Array[int] = province_system.normalize_neighbor_ids(source.get("neighbors", []))
