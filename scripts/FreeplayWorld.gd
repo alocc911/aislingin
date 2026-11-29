@@ -2,10 +2,9 @@ extends RefCounted
 ## Freeplay region geometry. All coordinates are world-space, and all stored
 ## values are plain Variants (no scene nodes/resources in save data).
 const EPS: float = 0.12
-const MIN_GATE_LENGTH: float = 220.0
 const WALL_THICKNESS: float = 96.0
 const PASSAGE_RADIUS: float = LevelConfig.BALL_RADIUS_MIN_GRAND_MAP + 2.0
-const PREFERRED_GATE_LENGTH: float = 540.0
+const WIDTH_SEARCH_AFTER_SUCCESS: int = 24
 const MIN_PROVINCES: int = 8
 const MAX_ANCHORS: int = 16
 const CoastGeometry = preload("res://scripts/CoastalOwnershipGeometry.gd")
@@ -267,11 +266,90 @@ static func blocked_frontiers(regions: Array) -> Array:
 		blocked.append_array(region.get("contacts", []))
 	return blocked
 
+# Find exact positive-length intervals of a segment inside a polygon.
+# EPS is a numerical tolerance, not a gameplay minimum opening width.
+static func polygon_intervals(a: Vector2, b: Vector2, poly: PackedVector2Array) -> Array[Vector2]:
+	var result: Array[Vector2] = []
+	var delta: Vector2 = b - a
+	var length: float = delta.length()
+	if poly.size() < 3 or length <= EPS:
+		return result
+	if not bounds(poly).grow(EPS).intersects(bounds(PackedVector2Array([a,b])).grow(EPS), true):
+		return result
+	var cuts: Array[float] = [0.0, 1.0]
+	for i in range(poly.size()):
+		var p: Vector2 = poly[i]
+		var q: Vector2 = poly[(i + 1) % poly.size()]
+		var edge: Vector2 = q - p
+		var denom: float = delta.cross(edge)
+		if absf(denom) < 0.000001:
+			if absf(delta.normalized().cross(p - a)) <= EPS:
+				cuts.append(clampf((p - a).dot(delta) / delta.length_squared(), 0.0, 1.0))
+				cuts.append(clampf((q - a).dot(delta) / delta.length_squared(), 0.0, 1.0))
+			continue
+		var t: float = (p - a).cross(edge) / denom
+		var u: float = (p - a).cross(delta) / denom
+		if t >= 0.0 and t <= 1.0 and u >= 0.0 and u <= 1.0:
+			cuts.append(t)
+	cuts.sort()
+	for i in range(cuts.size() - 1):
+		var lo: float = cuts[i]
+		var hi: float = cuts[i+1]
+		if (hi - lo) * length <= EPS:
+			continue
+		if Geometry2D.is_point_in_polygon(a.lerp(b, (lo + hi) * 0.5), poly):
+			result.append(Vector2(lo, hi))
+	return result
+
+static func merge_intervals(intervals: Array[Vector2], length: float) -> Array[Vector2]:
+	var merged: Array[Vector2] = []
+	intervals.sort_custom(func(a: Vector2,b: Vector2) -> bool: return a.x < b.x)
+	for interval in intervals:
+		if (interval.y - interval.x) * length <= EPS:
+			continue
+		if not merged.is_empty() and interval.x <= merged[-1].y + 0.001 / maxf(length, EPS):
+			merged[-1] = Vector2(merged[-1].x, maxf(merged[-1].y, interval.y))
+		else:
+			merged.append(interval)
+	return merged
+
+# Use authoritative ownership cells, including their tiny coastal fragments.
+# Intersect a line just inside the coast; use a deeper probe only where the
+# immediate shoreline has no ownership fill (e.g. a wall-clipped corner).
+static func fill_intervals(province: Dictionary, a: Vector2, b: Vector2, inward: Vector2) -> Array[Vector2]:
+	var length: float = a.distance_to(b)
+	var result: Array[Vector2] = []
+	if province.is_empty() or length <= EPS:
+		return result
+	var raw: PackedVector2Array = province.get("polygon", PackedVector2Array())
+	if not raw.is_empty() and not bounds(raw).grow(350.0).intersects(bounds(PackedVector2Array([a,b])).grow(EPS), true):
+		return result
+	var pts: PackedVector2Array = province.get("coastal_fill_points", PackedVector2Array())
+	var cells: Array = province.get("coastal_fill_polygons", [])
+	if pts.is_empty() or cells.is_empty():
+		pts = province.get("canonical_mesh_points", PackedVector2Array())
+		cells = province.get("canonical_mesh_polygons", [])
+	for inset in [0.5, 12.0]:
+		var start: Vector2 = a + inward * float(inset)
+		var finish: Vector2 = b + inward * float(inset)
+		if pts.is_empty() or cells.is_empty():
+			result.append_array(polygon_intervals(start, finish, raw))
+		else:
+			var line_bounds: Rect2 = bounds(PackedVector2Array([start,finish])).grow(EPS)
+			for cell in cells:
+				var poly := PackedVector2Array()
+				for index in cell:
+					poly.append(pts[index])
+				if poly.size() >= 3 and bounds(poly).grow(EPS).intersects(line_bounds, true):
+					result.append_array(polygon_intervals(start, finish, poly))
+		if not result.is_empty():
+			break
+	return merge_intervals(result, length)
+
 static func frontier_runs(regions: Array, id: int) -> Array:
 	var province: Dictionary = find_province(regions, id)
 	if province.is_empty():
 		return []
-	var province_bounds: Rect2 = bounds(province.get("polygon", PackedVector2Array())).grow(100.0)
 	var blocked: Array = blocked_frontiers(regions)
 	var runs: Array = []
 	for region in regions:
@@ -284,33 +362,25 @@ static func frontier_runs(regions: Array, id: int) -> Array:
 			for i in range(coast.size()):
 				var a: Vector2 = coast[i]
 				var b: Vector2 = coast[(i + 1) % coast.size()]
-				if a.distance_to(b) < EPS:
+				if a.distance_to(b) <= EPS:
 					continue
 				for segment in closed_segments(a, b, blocked):
 					var start: Vector2 = segment["a"]
 					var end: Vector2 = segment["b"]
 					var direction: Vector2 = (end - start).normalized()
 					var outward := Vector2(direction.y, -direction.x)
-					var samples: int = maxi(1, ceili(start.distance_to(end) / 55.0))
-					for sample in range(samples):
-						var p: Vector2 = start.lerp(end, float(sample) / float(samples))
-						var q: Vector2 = start.lerp(end, float(sample + 1) / float(samples))
-						var center: Vector2 = (p + q) * 0.5
-						if not province_bounds.has_point(center) or not point_in_fill(province, center - outward * 12.0):
-							if not run.is_empty():
-								runs.append(run)
-								run = []
-							continue
-						if not run.is_empty() and Vector2(run[-1]["b"]).distance_to(p) > EPS * 4.0:
+					for interval in fill_intervals(province, start, end, -outward):
+						var p: Vector2 = start.lerp(end, interval.x)
+						var q: Vector2 = start.lerp(end, interval.y)
+						if not run.is_empty() and Vector2(run[-1]["b"]).distance_to(p) > EPS * 2.0:
 							runs.append(run)
 							run = []
 						run.append({"a": p, "b": q, "outward": outward, "length": p.distance_to(q)})
 			if not run.is_empty():
 				runs.append(run)
-	# Join wraparound ends of a single coastline.
 	for i in range(runs.size() - 1, -1, -1):
 		for j in range(i):
-			if Vector2(runs[i][-1]["b"]).distance_to(Vector2(runs[j][0]["a"])) <= EPS * 4.0:
+			if Vector2(runs[i][-1]["b"]).distance_to(Vector2(runs[j][0]["a"])) <= EPS * 2.0:
 				var combined: Array = runs[i].duplicate()
 				combined.append_array(runs[j])
 				runs[j] = combined
@@ -438,35 +508,21 @@ static func select_gate(contacts: Array, candidate: Dictionary, source: Dictiona
 		for closed in closed_segments(edge["a"], edge["b"], old_gates):
 			var a: Vector2 = closed["a"]
 			var b: Vector2 = closed["b"]
-			var samples: int = maxi(1, ceili(a.distance_to(b) / 25.0))
-			var run: Dictionary = {}
-			for k in range(samples):
-				var p: Vector2 = a.lerp(b, float(k) / float(samples))
-				var q: Vector2 = a.lerp(b, float(k + 1) / float(samples))
-				var mid: Vector2 = (p + q) * 0.5
-				var entry: int = -1
-				if point_in_fill(source, mid - normal * 12.0):
-					entry = candidate_entry(candidate, mid + normal * 12.0, offset, angle)
-				if entry >= 0:
-					for t in [0.03, 0.97]:
-						var probe: Vector2 = p.lerp(q, float(t))
-						if not point_in_fill(source, probe - normal * 12.0) or candidate_entry(candidate, probe + normal * 12.0, offset, angle) != entry:
-							entry = -1
-							break
-				if entry < 0:
-					if not run.is_empty():
-						runs.append(run)
-						run = {}
-					continue
-				if not run.is_empty() and int(run["entry"]) != entry:
-					runs.append(run)
-					run = {}
-				if run.is_empty():
-					run = {"a": p, "b": q, "entry": entry}
-				else:
-					run["b"] = q
-			if not run.is_empty():
-				runs.append(run)
+			var length: float = a.distance_to(b)
+			var source_intervals: Array[Vector2] = fill_intervals(source, a, b, -normal)
+			if source_intervals.is_empty():
+				continue
+			var local_a: Vector2 = (a - offset).rotated(-angle)
+			var local_b: Vector2 = (b - offset).rotated(-angle)
+			var local_normal: Vector2 = normal.rotated(-angle)
+			for province in candidate.get("provinces", []):
+				var entry_intervals: Array[Vector2] = fill_intervals(province, local_a, local_b, local_normal)
+				for src in source_intervals:
+					for dst in entry_intervals:
+						var lo: float = maxf(src.x, dst.x)
+						var hi: float = minf(src.y, dst.y)
+						if (hi - lo) * length > EPS:
+							runs.append({"a": a.lerp(b, lo), "b": a.lerp(b, hi), "entry": int(province["id"])})
 	var best: Dictionary = {}
 	var visited: Dictionary = {}
 	for i in range(runs.size()):
@@ -493,7 +549,7 @@ static func select_gate(contacts: Array, candidate: Dictionary, source: Dictiona
 				if near:
 					visited[j] = true
 					pending.append(j)
-		if length >= MIN_GATE_LENGTH and length > float(best.get("length", 0.0)):
+		if length > float(best.get("length", 0.0)):
 			best = {"entry": entry, "gates": gates, "length": length}
 	return best
 
@@ -605,16 +661,17 @@ static func try_place(candidate: Dictionary, regions: Array, source_id: int, anc
 	var offset: Vector2 = Vector2(anchor["center"]) - outward * depth - support + Vector2(-outward.y, outward.x) * lateral
 	var shifted: PackedVector2Array = translated(rotated, offset)
 	var candidate_bounds: Rect2 = bounds(shifted)
-	# Cheap frontier preflight: candidate must cover a nontrivial exposed
-	# section of the source boundary before any boolean or mesh clipping.
+	# Bounds-only preflight is conservative: do not infer lack of contact
+	# from sparse samples, and never reject a candidate for a short frontage.
 	if anchor.has("frontier"):
-		var possible: float = 0.0
+		var touches_bounds: bool = false
 		for edge in anchor["frontier"]:
-			var point: Vector2 = (Vector2(edge["a"]) + Vector2(edge["b"])) * 0.5 + Vector2(edge["outward"]) * 20.0
-			if candidate_bounds.has_point(point) and Geometry2D.is_point_in_polygon(point, shifted):
-				possible += float(edge["length"])
-		if possible < MIN_GATE_LENGTH * 0.75:
-			return reject(diagnostics, "frontier_preflight")
+			var edge_bounds: Rect2 = bounds(PackedVector2Array([edge["a"], edge["b"]])).grow(EPS)
+			if candidate_bounds.grow(EPS).intersects(edge_bounds, true):
+				touches_bounds = true
+				break
+		if not touches_bounds:
+			return reject(diagnostics, "frontier_bounds_disjoint")
 	var shifted_rings: Array = []
 	for ring in rings:
 		shifted_rings.append(rigid_polygon(ring, angle, offset))
@@ -648,16 +705,17 @@ static func try_place(candidate: Dictionary, regions: Array, source_id: int, anc
 		var selected: Dictionary = select_gate(component_contacts, candidate, source, offset, blocked, angle)
 		if selected.is_empty() or float(selected["length"]) <= float(passage.get("length", 0.0)):
 			continue
-		var geometry_only: Dictionary = {"coasts": component, "gates": selected["gates"], "contacts": component_contacts}
-		if passage_clearance(regions, geometry_only).is_empty():
-			continue
 		passage = selected
 		cropped_rings = component
 		coast = component[0]
 		contacts = component_contacts
 		land_area = component_area
 	if passage.is_empty():
-		return reject(diagnostics, "no_accessible_source_entry_gate")
+		return reject(diagnostics, "no_source_entry_contact")
+	# Once a placement has succeeded, skip expensive mesh work only when
+	# a different placement cannot improve the already accepted opening.
+	if float(passage["length"]) <= float(prepared.get("best_width", 0.0)):
+		return reject(diagnostics, "not_wider_than_accepted")
 	var gates: Array = passage["gates"]
 	var entry_id: int = int(passage["entry"])
 	var retained := PackedVector2Array()
@@ -787,10 +845,9 @@ static func try_place(candidate: Dictionary, regions: Array, source_id: int, anc
 	for province in kept:
 		ids.append(int(province["id"]))
 	var result: Dictionary = {"id": candidate["id"], "seed": candidate["seed"], "created_turn": candidate["created_turn"], "province_ids": ids, "provinces": kept, "coasts": cropped_rings, "terrain": terrain, "gates": gates, "contacts": contacts, "gate_length": passage["length"], "source_id": source_id, "entry_id": entry_global, "bosses_spawned": false, "placement_angle": angle, "placement_offset": offset}
-	var clearance: Dictionary = passage_clearance(regions, result)
-	if clearance.is_empty():
-		return reject(diagnostics, "physical_passage_blocked")
-	result["passage_clearance"] = clearance
+	# Clearance is informational only. Even an opening narrower than the
+	# minimum ball diameter is a valid strategic connection.
+	result["passage_clearance"] = passage_clearance(regions, result)
 	return result
 
 # Candidate faces are selected by coastline chord length. Rotate each
@@ -824,6 +881,8 @@ static func candidate_faces(candidate: Dictionary) -> Array:
 	return selected
 
 # Production and integration tests use the identical deterministic search.
+# Prefer the widest successful placement within a bounded improvement pass.
+# Never discard a valid map because its opening is narrow.
 static func find_placement(generator: Object, regions: Array, source_id: int, map_seed: int, generation_level: int, turn: int, first_id: int, diagnostics: Dictionary) -> Dictionary:
 	var sites: Array = anchors(regions, source_id)
 	if sites.is_empty():
@@ -833,9 +892,11 @@ static func find_placement(generator: Object, regions: Array, source_id: int, ma
 		for coast in oriented_coasts(region.get("coasts", [])):
 			if area(coast) > 0.0:
 				exteriors.append({"poly": coast, "bounds": bounds(coast)})
-	var prepared: Dictionary = {"exteriors": exteriors, "blocked": blocked_frontiers(regions)}
+	var prepared: Dictionary = {"exteriors": exteriors, "blocked": blocked_frontiers(regions), "best_width": 0.0}
 	var region_id: int = regions.size()
 	var difficulty_step: int = maxi(0, floori(float(turn - 1) / 10.0))
+	var best: Dictionary = {}
+	var remaining: int = WIDTH_SEARCH_AFTER_SUCCESS
 	for attempt in range(6):
 		var seed_value: int = maxi(1, int(hash("%d|freeplay|%d|%d|%d|%d" % [map_seed, region_id, source_id, turn, attempt])) & 0x7fffffff)
 		var target_count: int = mini(60, 36 + difficulty_step)
@@ -845,27 +906,33 @@ static func find_placement(generator: Object, regions: Array, source_id: int, ma
 			continue
 		var candidate: Dictionary = pack_region(generated["layout"], generator, region_id, turn)
 		var faces: Array = candidate_faces(candidate)
-		# Try a few original-orientation placements for continuity, then
-		# align broad candidate coast faces to the entire source frontier.
+		var trials: Array = []
 		for anchor in sites.slice(0, 3):
 			for depth in [450.0, 250.0, 700.0]:
-				var placed: Dictionary = try_place(candidate, regions, source_id, anchor, float(depth), first_id, diagnostics, 0.0, 0.0, {}, prepared)
-				if not placed.is_empty():
-					return placed
-		for anchor in sites:
-			for face in faces:
-				var angle: float = Vector2(face["outward"]).angle_to(-Vector2(anchor["outward"]))
-				for depth in [125.0, 300.0, 600.0, 1000.0]:
-					var placed: Dictionary = try_place(candidate, regions, source_id, anchor, float(depth), first_id, diagnostics, 0.0, angle, face, prepared)
-					if not placed.is_empty():
-						return placed
-			# Alternate support-point approaches cover concave frontiers.
-			for angle in [PI * 0.5, PI, -PI * 0.5, 0.0]:
-				for depth in [450.0, 1000.0]:
-					var placed: Dictionary = try_place(candidate, regions, source_id, anchor, float(depth), first_id, diagnostics, 0.0, float(angle), {}, prepared)
-					if not placed.is_empty():
-						return placed
-	return {}
+				trials.append({"anchor": anchor, "depth": depth, "angle": 0.0, "face": {}})
+		# Interleave anchors so the improvement pass considers other sections
+		# of the same province rather than exhausting only the first anchor.
+		for face in faces:
+			for depth in [125.0, 300.0, 600.0, 1000.0]:
+				for anchor in sites:
+					var angle: float = Vector2(face["outward"]).angle_to(-Vector2(anchor["outward"]))
+					trials.append({"anchor": anchor, "depth": depth, "angle": angle, "face": face})
+		for angle in [PI * 0.5, PI, -PI * 0.5, 0.0]:
+			for depth in [450.0, 1000.0]:
+				for anchor in sites:
+					trials.append({"anchor": anchor, "depth": depth, "angle": angle, "face": {}})
+		for trial in trials:
+			var placed: Dictionary = try_place(candidate, regions, source_id, trial["anchor"], float(trial["depth"]), first_id, diagnostics, 0.0, float(trial["angle"]), trial["face"], prepared)
+			if not placed.is_empty():
+				best = placed
+				prepared["best_width"] = float(best["gate_length"])
+			if not best.is_empty():
+				remaining -= 1
+				if remaining <= 0:
+					return best
+		if not best.is_empty():
+			return best
+	return best
 
 static func world_half_extents(regions: Array) -> Vector2:
 	var half: Vector2 = LevelConfig.GRAND_MAP_HALF_EXTENTS
