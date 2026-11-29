@@ -1340,7 +1340,7 @@ func _instantiate_freeplay_world() -> void:
 			var coast: PackedVector2Array = coast_any
 			for i in range(coast.size()):
 				for segment in FreeplayWorld.closed_segments(coast[i], coast[(i + 1) % coast.size()], skipped):
-					_main.generator._spawn_outer_barrier_segment(barrier_root, segment["a"], segment["b"], 96.0, color)
+					FreeplayWorld.spawn_wall(barrier_root, segment["a"], segment["b"], gates, color)
 
 
 func force_grand_map_wall_reset() -> void:
