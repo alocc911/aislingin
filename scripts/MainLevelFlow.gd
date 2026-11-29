@@ -2833,7 +2833,7 @@ func _should_spawn_boss_for_current_turn() -> bool:
 
 
 func _maybe_spawn_boss_for_current_turn() -> String:
-	if _main != null and _main.get("freeplay_enabled") == true:
+	if _main != null and _main.has_method("initialize_freeplay_region") and _main.get("freeplay_enabled") == true:
 		return "" # Freeplay arrivals run at the strategic turn boundary.
 	if not _should_spawn_boss_for_current_turn():
 		return ""
