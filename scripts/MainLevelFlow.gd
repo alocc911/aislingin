@@ -1322,6 +1322,8 @@ const FreeplayWorld = preload("res://scripts/FreeplayWorld.gd")
 
 
 func _instantiate_freeplay_world() -> void:
+	# Initial generation and save restore both pass through this path.
+	_main._ensure_global_background_backdrop()
 	for region in _main.freeplay_regions:
 		_main.generator._instance_layout(FreeplayWorld.unpack_region(region), _main.zones_root, _main.obstacles_root, _main.pins_root, _main.provinces_root)
 	var barrier_root := Node2D.new()
