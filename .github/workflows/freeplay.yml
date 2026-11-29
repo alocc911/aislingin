@@ -1,0 +1,29 @@
+name: Freeplay regression
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/**'
+      - '.github/workflows/freeplay.yml'
+  workflow_dispatch:
+jobs:
+  freeplay:
+    runs-on: ubuntu-latest
+    container:
+      image: barichello/godot-ci:4.7.2
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Import and validate scripts
+        shell: bash
+        run: |
+          set -o pipefail
+          godot --headless --path . --editor --import 2>&1 | tee import.log
+          if grep -E 'SCRIPT ERROR|Parse Error|Compile Error' import.log; then exit 1; fi
+      - name: Freeplay geometry and serialization regression
+        shell: bash
+        run: |
+          set -o pipefail
+          godot --headless --path . --script res://scripts/FreeplayRegression.gd 2>&1 | tee freeplay.log
+          if grep -E 'SCRIPT ERROR|Parse Error|Compile Error|FREEPLAY_TEST_FAIL' freeplay.log; then exit 1; fi
+          grep -q FREEPLAY_TEST_PASS freeplay.log
