@@ -409,3 +409,41 @@ static func world_half_extents(regions: Array) -> Vector2:
 			half.x = maxf(half.x, maxf(absf(rect.position.x), absf(rect.end.x)) + 200.0)
 			half.y = maxf(half.y, maxf(absf(rect.position.y), absf(rect.end.y)) + 200.0)
 	return half
+
+# Save validation checks referential integrity before replacing a live world.
+static func validate_regions(regions: Array, states: Array) -> bool:
+	if regions.is_empty():
+		return false
+	var known: Dictionary = {}
+	for i in range(regions.size()):
+		if not (regions[i] is Dictionary):
+			return false
+		var region: Dictionary = regions[i]
+		if int(region.get("id", -1)) != i or not (region.get("provinces") is Array) or not (region.get("coasts") is Array) or not (region.get("province_ids") is Array):
+			return false
+		if region["provinces"].is_empty() or region["coasts"].is_empty() or region["provinces"].size() != region["province_ids"].size():
+			return false
+		for coast in region["coasts"]:
+			if not (coast is PackedVector2Array) or coast.size() < 3:
+				return false
+		for p in region["provinces"]:
+			if not (p is Dictionary) or not (p.get("polygon") is PackedVector2Array) or p["polygon"].size() < 3:
+				return false
+			var id: int = int(p.get("id", -1))
+			if id < 0 or known.has(id) or not region["province_ids"].has(id):
+				return false
+			known[id] = true
+	if known.size() != states.size():
+		return false
+	var seen: Dictionary = {}
+	for state in states:
+		if not (state is Dictionary):
+			return false
+		var id: int = int(state.get("id", -1))
+		if not known.has(id) or seen.has(id):
+			return false
+		seen[id] = true
+		for neighbor in state.get("neighbors", []):
+			if not known.has(int(neighbor)):
+				return false
+	return true

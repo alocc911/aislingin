@@ -884,10 +884,11 @@ func get_required_hits_for_part(part_name: String, boss_id: int = -1) -> int:
 		_:
 			return 0
 	var resolved_hits: int = base_hits + _get_campaign_extra_hits_for_part(normalized_part_name)
-	var region_boss: Dictionary = get_boss_state(resolved_boss_id)
-	if region_boss.has("freeplay_creation_turn"):
-		# Provisional monotonic scaling: +1 HP per part per ten elapsed turns.
-		resolved_hits += maxi(0, int((int(region_boss["freeplay_creation_turn"]) - 1) / 10.0))
+	if _main != null and _main.has_method("initialize_freeplay_region") and bool(_main.get("freeplay_enabled")):
+		var region_boss: Dictionary = get_boss_state(resolved_boss_id)
+		if region_boss.has("freeplay_creation_turn"):
+			# Provisional monotonic scaling: +1 HP per part per ten elapsed turns.
+			resolved_hits += maxi(0, int((int(region_boss["freeplay_creation_turn"]) - 1) / 10.0))
 	if _main != null and _main.has_method("_get_boss_debug_required_hits_override"):
 		var override_hits_any: Variant = _main.call("_get_boss_debug_required_hits_override", normalized_part_name, resolved_boss_id)
 		if override_hits_any is int:

@@ -978,6 +978,8 @@ func clear_level() -> void:
 func is_same_run_grand_map_topology_valid() -> bool:
 	if _main == null:
 		return false
+	if _main.has_method("initialize_freeplay_region") and bool(_main.get("freeplay_enabled")):
+		return _count_live_grand_map_province_nodes() > 0 and _count_live_grand_map_province_nodes() == _main._province_persistence.size()
 	if not is_instance_valid(_main.provinces_root):
 		return false
 	if _count_live_grand_map_province_nodes() <= 0:
@@ -1085,16 +1087,25 @@ func generate_grand_map() -> void:
 		_main.generator = LevelGenerator.new()
 
 	var restored_from_snapshot: bool = false
+	var freeplay: bool = _main.has_method("initialize_freeplay_region") and bool(_main.get("freeplay_enabled"))
 	if not _is_grand_map_snapshot_valid_for_current_run() and (_cached_grand_map_seed != 0 or _cached_grand_map_generation_level != 0):
 		_invalidate_grand_map_snapshot()
 
 	var opening_tutorial_active: bool = is_opening_gameplay_tutorial_active()
-	if opening_tutorial_active:
+	if freeplay:
+		if not _main.initialize_freeplay_region():
+			if _main.ui_bridge != null:
+				_main.ui_bridge.ui_set_status("Freeplay geography generation failed. Restart to retry.")
+			return
+		_instantiate_freeplay_world()
+		# Authoritative strategic state is maintained independently of nodes.
+		restored_from_snapshot = not _main._province_persistence.is_empty()
+	elif opening_tutorial_active:
 		_invalidate_grand_map_snapshot()
 		restored_from_snapshot = false
 	else:
 		restored_from_snapshot = _restore_cached_grand_map_snapshot()
-	if not restored_from_snapshot:
+	if not restored_from_snapshot and not freeplay:
 		if opening_tutorial_active:
 			_generate_opening_gameplay_tutorial_grand_map()
 		else:
@@ -1122,7 +1133,7 @@ func generate_grand_map() -> void:
 			_main.province_system.apply_persistence_to_province_visuals()
 		else:
 			_main.province_system.sync_province_persistence()
-	if not restored_from_snapshot:
+	if not restored_from_snapshot and not freeplay:
 		_cache_current_grand_map_snapshot()
 
 	if not opening_tutorial_active:
@@ -1307,6 +1318,27 @@ func center_camera_on_turn_origin_province() -> void:
 		_main._store_current_grand_map_camera_state()
 
 
+const FreeplayWorld = preload("res://scripts/FreeplayWorld.gd")
+
+
+func _instantiate_freeplay_world() -> void:
+	for region in _main.freeplay_regions:
+		_main.generator._instance_layout(FreeplayWorld.unpack_region(region), _main.zones_root, _main.obstacles_root, _main.pins_root, _main.provinces_root)
+	var barrier_root := Node2D.new()
+	barrier_root.name = "GrandMapOuterBarrier"
+	barrier_root.z_as_relative = false
+	barrier_root.z_index = LevelConfig.VISUAL_LAYER_STATIC_OBSTACLES
+	_main.obstacles_root.add_child(barrier_root)
+	var color: Color = ProjectSettings.get_setting("rendering/environment/defaults/default_clear_color", Color(0.96, 0.82, 0.55, 1.0))
+	var gates: Array = FreeplayWorld.all_gates(_main.freeplay_regions)
+	for region in _main.freeplay_regions:
+		for coast_any in region.get("coasts", []):
+			var coast: PackedVector2Array = coast_any
+			for i in range(coast.size()):
+				for segment in FreeplayWorld.closed_segments(coast[i], coast[(i + 1) % coast.size()], gates):
+					_main.generator._spawn_outer_barrier_segment(barrier_root, segment["a"], segment["b"], 96.0, color)
+
+
 func force_grand_map_wall_reset() -> void:
 	if _main == null:
 		return
@@ -1315,10 +1347,11 @@ func force_grand_map_wall_reset() -> void:
 
 	var thick: float = LevelConfig.GRAND_MAP_WALL_THICKNESS
 	var safety: float = 80.0
-	var horiz: float = LevelConfig.GRAND_MAP_WORLD_SIZE.x + thick * 2.0 + safety * 2.0
-	var vert: float = LevelConfig.GRAND_MAP_WORLD_SIZE.y + thick * 2.0 + safety * 2.0
-	var half_x: float = LevelConfig.GRAND_MAP_HALF_EXTENTS.x
-	var half_y: float = LevelConfig.GRAND_MAP_HALF_EXTENTS.y
+	var world_half: Vector2 = _main.freeplay_world_half_extents() if _main.has_method("freeplay_world_half_extents") and bool(_main.get("freeplay_enabled")) else LevelConfig.GRAND_MAP_HALF_EXTENTS
+	var horiz: float = world_half.x * 2.0 + thick * 2.0 + safety * 2.0
+	var vert: float = world_half.y * 2.0 + thick * 2.0 + safety * 2.0
+	var half_x: float = world_half.x
+	var half_y: float = world_half.y
 
 	if _main.wall_top_shape and _main.wall_top_shape.shape is RectangleShape2D:
 		(_main.wall_top_shape.shape as RectangleShape2D).size = Vector2(horiz, thick)
@@ -3721,6 +3754,12 @@ func _build_live_boss_candidate_provinces() -> Array[Dictionary]:
 		var area: float = 0.0
 		var is_target: bool = false
 		var has_live_geometry: bool = false
+		if not live_candidate_by_id.has(province_id) and _main.has_method("initialize_freeplay_region") and bool(_main.get("freeplay_enabled")):
+			var definition: Dictionary = FreeplayWorld.find_province(_main.freeplay_regions, province_id)
+			var stored_polygon: PackedVector2Array = definition.get("polygon", PackedVector2Array())
+			if stored_polygon.size() >= 3:
+				center = _estimate_polygon_center(stored_polygon)
+				area = _estimate_polygon_area(stored_polygon)
 		if live_candidate_by_id.has(province_id):
 			var live_entry: Dictionary = live_candidate_by_id[province_id]
 			center = Vector2(live_entry.get("center", center))
