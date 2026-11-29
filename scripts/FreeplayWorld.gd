@@ -176,6 +176,11 @@ static func find_province(regions: Array, id: int) -> Dictionary:
 	return {}
 
 static func point_in_fill(province: Dictionary, point: Vector2) -> bool:
+	if province.is_empty():
+		return false
+	var raw: PackedVector2Array = province.get("polygon", PackedVector2Array())
+	if not raw.is_empty() and not bounds(raw).grow(350.0).has_point(point):
+		return false
 	var pts: PackedVector2Array = province.get("coastal_fill_points", PackedVector2Array())
 	var cells: Array = province.get("coastal_fill_polygons", [])
 	if pts.is_empty() or cells.is_empty():
@@ -322,6 +327,12 @@ static func select_gate(contacts: Array, candidate: Dictionary, source: Dictiona
 				var entry: int = -1
 				if point_in_fill(source, mid - normal * 12.0):
 					entry = candidate_entry(candidate, mid + normal * 12.0, offset)
+				if entry >= 0:
+					for t in [0.03, 0.97]:
+						var probe: Vector2 = p.lerp(q, float(t))
+						if not point_in_fill(source, probe - normal * 12.0) or candidate_entry(candidate, probe + normal * 12.0, offset) != entry:
+							entry = -1
+							break
 				if entry < 0:
 					if not run.is_empty():
 						runs.append(run)
@@ -416,6 +427,12 @@ static func try_place(candidate: Dictionary, regions: Array, source_id: int, anc
 		return reject(diagnostics, "no_continuous_source_entry_gate")
 	var gates: Array = passage["gates"]
 	var entry_id: int = int(passage["entry"])
+	# The existing exterior wall projects into new land at all closed
+	# contacts. Remove that footprint from the NEW ownership fill only.
+	var fill_cutters: Array = cutters.duplicate()
+	for contact in contacts:
+		for closed in closed_segments(contact["a"], contact["b"], gates):
+			fill_cutters.append(CoastGeometry._wall_rectangle(closed["a"], closed["b"], 96.0))
 	var kept: Array[Dictionary] = []
 	var remap: Dictionary = {}
 	var total_fill: float = 0.0
@@ -430,7 +447,7 @@ static func try_place(candidate: Dictionary, regions: Array, source_id: int, anc
 		var canonical_cells: Array = province.get("canonical_mesh_polygons", [])
 		var coastal_points: PackedVector2Array = province.get("coastal_fill_points", canonical_points)
 		var coastal_cells: Array = province.get("coastal_fill_polygons", canonical_cells)
-		var coastal: Dictionary = clip_mesh(coastal_points, coastal_cells, offset, cutters)
+		var coastal: Dictionary = clip_mesh(coastal_points, coastal_cells, offset, fill_cutters)
 		if not bool(coastal["ok"]):
 			return reject(diagnostics, "coastal_mesh_crop")
 		if float(coastal["area"]) < 0.01:
@@ -522,6 +539,38 @@ static func try_place(candidate: Dictionary, regions: Array, source_id: int, anc
 	for province in kept:
 		ids.append(int(province["id"]))
 	return {"id": candidate["id"], "seed": candidate["seed"], "created_turn": candidate["created_turn"], "province_ids": ids, "provinces": kept, "coasts": cropped_rings, "terrain": terrain, "gates": gates, "contacts": contacts, "gate_length": passage["length"], "source_id": source_id, "entry_id": entry_global, "bosses_spawned": false}
+
+# Production and integration tests use exactly the same deterministic search.
+static func find_placement(generator: Object, regions: Array, source_id: int, map_seed: int, generation_level: int, turn: int, first_id: int, diagnostics: Dictionary) -> Dictionary:
+	var sites: Array = anchors(regions, source_id)
+	if sites.is_empty():
+		return reject(diagnostics, "no_frontier_anchor")
+	var region_id: int = regions.size()
+	var difficulty_step: int = maxi(0, floori(float(turn - 1) / 10.0))
+	for attempt in range(6):
+		var seed_value: int = maxi(1, int(hash("%d|freeplay|%d|%d|%d|%d" % [map_seed, region_id, source_id, turn, attempt])) & 0x7fffffff)
+		var target_count: int = mini(60, 36 + difficulty_step)
+		var generated: Dictionary = generator.build_freeplay_candidate(seed_value, generation_level, target_count)
+		if not bool(generated.get("accepted", false)):
+			reject(diagnostics, "candidate_generation")
+			continue
+		var candidate: Dictionary = pack_region(generated["layout"], generator, region_id, turn)
+		var fallback: Dictionary = {}
+		for lateral in [0.0, -250.0, 250.0, -500.0, 500.0]:
+			for anchor in sites:
+				for depth in [250.0, 450.0, 700.0, 1000.0, 125.0, 1400.0]:
+					var placed: Dictionary = try_place(candidate, regions, source_id, anchor, float(depth), first_id, diagnostics, float(lateral))
+					if placed.is_empty():
+						continue
+					if float(placed.get("gate_length", 0.0)) >= PREFERRED_GATE_LENGTH:
+						return placed
+					# A narrower opening remains usable by a smaller ball.
+					# Prefer the widest valid opening on this search pass.
+					if float(placed["gate_length"]) > float(fallback.get("gate_length", 0.0)):
+						fallback = placed
+				if not fallback.is_empty():
+					return fallback
+	return {}
 
 static func world_half_extents(regions: Array) -> Vector2:
 	var half: Vector2 = LevelConfig.GRAND_MAP_HALF_EXTENTS
