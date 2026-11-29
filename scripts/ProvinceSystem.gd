@@ -251,7 +251,6 @@ const BUILDING_SPRITE_PATHS := {
 }
 
 const BUILDING_CATALOG := {
-	"freeplay_expansion": {"id": BUILDING_EXPANSION, "display_name": "Expansion Building", "max_tier": 1, "unique_per_province": false, "base_build_cost": 15, "base_build_progress_required": 30, "tier_effects": {"1": {}}},
 	"club_factory": {
 		"id": BUILDING_CLUB_FACTORY,
 		"display_name": "Club Factory",
@@ -342,7 +341,8 @@ const BUILDING_CATALOG := {
 			"2": {"native_accommodation": 100.0},
 			"3": {"native_accommodation": 150.0}
 		}
-	}
+	},
+	"freeplay_expansion": {"id": BUILDING_EXPANSION, "display_name": "Expansion Building", "max_tier": 1, "unique_per_province": false, "base_build_cost": 15, "base_build_progress_required": 30, "tier_effects": {"1": {}}}
 }
 
 const BOSS_HOME_FILL_COLOR := Color(0.62, 0.14, 0.78, 0.62)
