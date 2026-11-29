@@ -22,6 +22,8 @@ func _is_grand_map_phase() -> bool:
 
 
 func _get_phase_playable_half_extents() -> Vector2:
+	if _is_grand_map_phase() and _main.has_method("freeplay_world_half_extents") and bool(_main.get("freeplay_enabled")):
+		return _main.freeplay_world_half_extents() - Vector2.ONE * LevelConfig.GRAND_MAP_WALL_INSET
 	return LevelConfig.GRAND_MAP_PLAYABLE_HALF_EXTENTS if _is_grand_map_phase() else LevelConfig.PLAYABLE_HALF_EXTENTS
 
 
@@ -172,6 +174,8 @@ func sync_runtime_bounds_to_camera() -> void:
 
 	var use_grand: bool = _is_grand_map_phase()
 	var half_ext: Vector2 = LevelConfig.GRAND_MAP_HALF_EXTENTS if use_grand else LevelConfig.WORLD_HALF_EXTENTS
+	if use_grand and _main.has_method("freeplay_world_half_extents") and bool(_main.get("freeplay_enabled")):
+		half_ext = _main.freeplay_world_half_extents()
 	var wall_thickness: float = LevelConfig.GRAND_MAP_WALL_THICKNESS if use_grand else LevelConfig.WORLD_WALL_THICKNESS
 
 	if _main.wall_top:

@@ -1,6 +1,7 @@
 extends Node
 
 const MODE_NORMAL: String = "normal"
+const MODE_FREEPLAY: String = "freeplay"
 const MODE_BOSS_DEBUG: String = "boss_debug"
 const LIMB_NONE: String = ""
 const LIMB_LEFT_ARM: String = "left_arm"
@@ -43,7 +44,9 @@ static func set_tutorial_enabled(enabled: bool) -> void:
 
 
 static func set_mode(mode: String) -> void:
-	if mode == MODE_BOSS_DEBUG:
+	if mode == MODE_FREEPLAY:
+		selected_mode = MODE_FREEPLAY
+	elif mode == MODE_BOSS_DEBUG:
 		selected_mode = MODE_BOSS_DEBUG
 	else:
 		selected_mode = MODE_NORMAL

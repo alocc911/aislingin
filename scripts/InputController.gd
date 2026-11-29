@@ -1224,6 +1224,8 @@ func get_current_map_half_extents() -> Vector2:
 	if _main == null:
 		return LevelConfig.WORLD_HALF_EXTENTS
 	if _main._current_phase == LevelConfig.PHASE_GRAND_MAP:
+		if _main.has_method("freeplay_world_half_extents") and bool(_main.get("freeplay_enabled")):
+			return _main.freeplay_world_half_extents()
 		return LevelConfig.GRAND_MAP_HALF_EXTENTS
 	return LevelConfig.WORLD_HALF_EXTENTS
 

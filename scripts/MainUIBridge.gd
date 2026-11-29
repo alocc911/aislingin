@@ -238,7 +238,7 @@ func ui_refresh_header() -> void:
 
 	var level_text: String = ""
 	if _main._current_phase == "grand_map":
-		level_text = "Level %d — Turn %d" % [_main.get_campaign_current_level_progress(), _main.turn_number]
+		level_text = "Freeplay — Turn %d • %d maps" % [_main.turn_number, _main.freeplay_regions.size()] if _main.has_method("initialize_freeplay_region") and bool(_main.get("freeplay_enabled")) else "Level %d — Turn %d" % [_main.get_campaign_current_level_progress(), _main.turn_number]
 	else:
 		level_text = _get_engagement_type_label()
 

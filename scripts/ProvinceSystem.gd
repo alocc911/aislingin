@@ -38,6 +38,7 @@ const BUILDING_TRAP_FACTORY := "trap_factory"
 const BUILDING_CATAPULT := "catapult"
 const BUILDING_HOME_CAVE := "home_cave"
 const BUILDING_FARM := "farm"
+const BUILDING_EXPANSION := "freeplay_expansion"
 const BUILDING_MANSION := "mansion"
 const BUILDING_TENEMENT := "tenement"
 const BUILDING_DEFENSE_NEST := BUILDING_TRAP_FACTORY
@@ -340,7 +341,8 @@ const BUILDING_CATALOG := {
 			"2": {"native_accommodation": 100.0},
 			"3": {"native_accommodation": 150.0}
 		}
-	}
+	},
+	"freeplay_expansion": {"id": BUILDING_EXPANSION, "display_name": "Expansion Building", "max_tier": 1, "unique_per_province": false, "base_build_cost": 15, "base_build_progress_required": 30, "tier_effects": {"1": {}}}
 }
 
 const BOSS_HOME_FILL_COLOR := Color(0.62, 0.14, 0.78, 0.62)
@@ -1284,6 +1286,9 @@ func normalize_typed_buildings(raw_buildings: Variant) -> Dictionary:
 			merged_tiers[tier_key] = int(merged_tiers.get(tier_key, 0)) + int(legacy_tiers.get(tier_key, 0))
 		raw[canonical_id] = merged_tiers
 	for building_id in BUILDING_CATALOG.keys():
+		# Ordinary campaign dictionaries must remain byte-for-byte compatible.
+		if building_id == BUILDING_EXPANSION and not raw.has(building_id):
+			continue
 		var tiers: Dictionary = _normalize_building_tier_counts(raw.get(building_id, {}))
 		var definition: Dictionary = BUILDING_CATALOG[building_id]
 		if bool(definition.get("unique_per_province", false)):
@@ -1503,7 +1508,11 @@ func get_typed_building_count(province_state: Dictionary, building_type: String,
 
 func calculate_occupied_building_slots(province_state: Dictionary) -> int:
 	normalize_province_economy_state(province_state)
-	return _calculate_occupied_building_slots_without_normalize(province_state)
+	return _capacity_slots_used_without_normalize(province_state)
+
+
+func _capacity_slots_used_without_normalize(province_state: Dictionary) -> int:
+	return _calculate_occupied_building_slots_without_normalize(province_state) - _get_typed_building_count_without_normalize(province_state, BUILDING_EXPANSION)
 
 
 func _calculate_occupied_building_slots_without_normalize(province_state: Dictionary) -> int:
@@ -1559,6 +1568,18 @@ func get_building_display_name(building_type: String) -> String:
 
 func can_add_typed_building(province_state: Dictionary, building_type: String, tier: int = 1, state_already_normalized: bool = false) -> bool:
 	building_type = get_canonical_building_type(building_type)
+	if building_type == BUILDING_EXPANSION:
+		if _main == null or not _main.has_method("freeplay_can_expand") or tier != 1 or get_relation_to_player_for_province_state(province_state) != RELATION_SELF:
+			return false
+		var id: int = int(province_state.get("id", -1))
+		if not _main.freeplay_can_expand(id):
+			return false
+		# Allow another building after a completed gate only if an unused
+		# coastline remains; do not reserve several projects for the same site.
+		var index: int = find_persistence_index_by_id(id)
+		if index < 0:
+			return false
+		return _get_typed_building_count_without_normalize(province_state, building_type) <= _get_typed_building_count_without_normalize(_main._province_persistence[index], building_type)
 	if building_type == BUILDING_HOME_CAVE and _main != null and _main.has_method("get_player_capital_province_id"):
 		if int(province_state.get("id", -1)) != int(_main.call("get_player_capital_province_id")):
 			return false
@@ -1568,7 +1589,7 @@ func can_add_typed_building(province_state: Dictionary, building_type: String, t
 	if tier < 1 or tier > int(definition.get("max_tier", 3)):
 		return false
 	if state_already_normalized:
-		if get_province_building_capacity(province_state) - _calculate_occupied_building_slots_without_normalize(province_state) <= 0:
+		if get_province_building_capacity(province_state) - _capacity_slots_used_without_normalize(province_state) <= 0:
 			return false
 		if bool(definition.get("unique_per_province", false)) and _get_typed_building_count_without_normalize(province_state, building_type) > 0:
 			return false
@@ -2319,7 +2340,9 @@ func _advance_active_construction(province_state: Dictionary, starvation_tier_ov
 		var building_type: String = String(project.get("building_type", ""))
 		var target_tier: int = int(project.get("target_tier", 1))
 		if project_type == CONSTRUCTION_PROJECT_BUILD:
-			add_typed_building(province_state, building_type, target_tier)
+			var completed: bool = add_typed_building(province_state, building_type, target_tier)
+			if completed and building_type == BUILDING_EXPANSION and _main != null and _main.has_method("queue_freeplay_expansion"):
+				_main.queue_freeplay_expansion(int(province_state.get("id", -1)))
 		elif project_type == CONSTRUCTION_PROJECT_UPGRADE:
 			upgrade_typed_building(province_state, building_type, target_tier - 1)
 		elif project_type == CONSTRUCTION_PROJECT_DEMOLISH:
@@ -2467,6 +2490,8 @@ func build_valid_construction_candidates(province_state: Dictionary) -> Array[Di
 		"tier": 1
 	})
 	for building_type in BUILDING_CATALOG.keys():
+		if building_type == BUILDING_EXPANSION:
+			continue # Expansion is never an AI-recommended order.
 		var definition: Dictionary = BUILDING_CATALOG.get(building_type, {})
 		var display_name: String = String(definition.get("display_name", building_type))
 		if can_add_typed_building(province_state, building_type, 1, true):
@@ -3705,6 +3730,8 @@ func build_province_construction_actions(province_id: int) -> Array[Dictionary]:
 		return actions
 	var reserved_state: Dictionary = _make_construction_reservation_state(province_state)
 	actions = build_valid_construction_candidates(reserved_state)
+	if can_add_typed_building(reserved_state, BUILDING_EXPANSION, 1, true):
+		actions.append({"label": "Build Expansion Building (no slot)", "request_type": CONSTRUCTION_PROJECT_BUILD, "building_type": BUILDING_EXPANSION, "tier": 1})
 	for i in range(actions.size()):
 		var cost_action: Dictionary = actions[i].duplicate(true)
 		if String(cost_action.get("request_type", "")) == CONSTRUCTION_PROJECT_REPAIR:
@@ -5109,6 +5136,43 @@ func is_boss_faction_province_state(province_state: Dictionary) -> bool:
 		if province_faction_id == int(boss_faction_id):
 			return true
 	return false
+
+
+func make_freeplay_initial_state(definition: Dictionary, creation_turn: int) -> Dictionary:
+	var state: Dictionary = {
+		"id": int(definition["id"]),
+		"type": String(definition["type"]),
+		"faction_id": int(definition["faction_id"]),
+		PROVINCE_NAME_KEY: String(definition.get(PROVINCE_NAME_KEY, "")),
+		"neighbors": normalize_neighbor_ids(definition.get("neighbors", [])),
+		"remaining_troops": int(definition["troops"]),
+		"remaining_buildings": int(definition["buildings"]),
+		"invading_troops": 0,
+		"encounter_seed": 0,
+		"encounter_level": 0,
+		"construction_progress": 0,
+		"is_target": false,
+		"is_boss_home": false,
+		"capture_source": CAPTURE_SOURCE_NONE,
+		CALTROPS_KEY: [],
+		PROVINCE_GOLD_PRODUCTION_KEY: int(definition.get(PROVINCE_GOLD_PRODUCTION_KEY, 0)),
+		PROVINCE_FREE_BUILDINGS_KEY: int(definition.get(PROVINCE_FREE_BUILDINGS_KEY, 0)),
+		PROVINCE_BUILDING_CAPACITY_KEY: int(definition.get(PROVINCE_BUILDING_CAPACITY_KEY, LevelConfig.PROVINCE_BUILDING_CAP_MIN)),
+		PROVINCE_ENGAGEMENT_MAP_TYPE_KEY: String(definition.get(PROVINCE_ENGAGEMENT_MAP_TYPE_KEY, LevelConfig.ENGAGEMENT_MAP_TYPE_NORMAL))
+	}
+	normalize_province_economy_state(state)
+	if String(state["type"]) == LevelConfig.PROVINCE_TYPE_ENEMY:
+		var step: int = maxi(0, floori(float(creation_turn - 1) / 10.0))
+		state["remaining_troops"] = int(state["remaining_troops"]) + 2 * step
+		state[PROVINCE_BUILDING_CAPACITY_KEY] = LevelConfig.clamp_province_building_cap(int(state[PROVINCE_BUILDING_CAPACITY_KEY]) + step)
+		var population: Dictionary = state[PROVINCE_POPULATION_KEY]
+		for group in population.keys():
+			population[group] = float(population[group]) * (1.0 + 0.12 * float(step))
+		var order: Array[String] = [BUILDING_FARM, BUILDING_TENEMENT, BUILDING_MANSION, BUILDING_CLUB_FACTORY, BUILDING_TRAP_FACTORY]
+		for i in range(mini(step, calculate_remaining_building_slots(state))):
+			add_typed_building(state, order[i % order.size()], 1)
+		recalculate_province_derived_economy(state)
+	return state
 
 
 func get_initial_province_counts(province_type: String) -> Dictionary:

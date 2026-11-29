@@ -38,6 +38,7 @@ const TutorialGuideScript = preload("res://scripts/TutorialGuide.gd")
 const PerformanceDiagnosticsScript = preload("res://scripts/PerformanceDiagnostics.gd")
 const CutsceneLibraryScript = preload("res://scripts/CutsceneLibrary.gd")
 const RunConfig = preload("res://scripts/RunConfig.gd")
+const FreeplayWorld = preload("res://scripts/FreeplayWorld.gd")
 
 @onready var camera_2d: Camera2D = $Camera2D
 @onready var zones_root: Node2D = $World/Zones
@@ -194,6 +195,7 @@ var _automated_turn_resolution_depth: int = 0
 var _automated_turn_visual_flush_pending: bool = false
 var _skip_to_end_visual_flush_pending: bool = false
 var _global_background_backdrop_seed: int = -1
+var _global_background_backdrop_freeplay: bool = false
 var _construction_build_mode_enabled: bool = false
 var _boss_clash_preview_queue: Array[Dictionary] = []
 var _boss_clash_preview_running: bool = false
@@ -2079,6 +2081,9 @@ func _is_skip_to_end_running() -> bool:
 
 
 func _can_show_skip_to_end_button() -> bool:
+	# Freeplay has no end to skip to. Keep ordinary rest/turn controls.
+	if freeplay_enabled:
+		return false
 	if _current_phase != LevelConfig.PHASE_GRAND_MAP:
 		return false
 	if state == GameState.GAME_OVER:
@@ -2529,7 +2534,7 @@ func _browser_save_is_available() -> bool:
 
 
 func _build_browser_save_payload() -> Dictionary:
-	return {
+	var payload: Dictionary = {
 		"format": "SunnySlopesGame",
 		"version": 3,
 		"wind_control_decrease": wind_control_decrease_mode,
@@ -2568,6 +2573,12 @@ func _build_browser_save_payload() -> Dictionary:
 		"permanent_upgrades": [permanent_bigger_count, permanent_heavier_count, permanent_poison_count, permanent_forcefield_count, permanent_magnet_count]
 	}
 
+	if freeplay_enabled:
+		payload["version"] = 4
+		payload["freeplay"] = true
+		payload["freeplay_regions"] = freeplay_regions.duplicate(true)
+	return payload
+
 
 func _download_browser_save() -> void:
 	if not _browser_save_is_available():
@@ -2579,7 +2590,7 @@ func _download_browser_save() -> void:
 			ui_bridge.ui_set_status("Browser download requires the Web edition.")
 		return
 	var buffer: PackedByteArray = var_to_bytes(_build_browser_save_payload())
-	JavaScriptBridge.download_buffer(buffer, "sunnyslopes-level-%d-turn-%d.ssave" % [campaign_level_progress, turn_number])
+	JavaScriptBridge.download_buffer(buffer, ("sunnyslopes-freeplay-turn-%d.ssave" % turn_number) if freeplay_enabled else ("sunnyslopes-level-%d-turn-%d.ssave" % [campaign_level_progress, turn_number]))
 	if ui_bridge != null:
 		ui_bridge.ui_set_status("Saved game sent to browser downloads.")
 
@@ -2622,7 +2633,7 @@ func _on_browser_save_file_loaded(args: Array) -> void:
 	if args.is_empty() or not _browser_save_is_available():
 		return
 	var buffer: PackedByteArray = Marshalls.base64_to_raw(String(args[0]))
-	if buffer.is_empty() or buffer.size() > 20000000:
+	if buffer.is_empty() or buffer.size() > 134217728:
 		if ui_bridge != null:
 			ui_bridge.ui_set_status("Invalid saved game file.")
 		return
@@ -2641,11 +2652,31 @@ func _on_browser_save_file_loaded(args: Array) -> void:
 
 func _restore_browser_saved_game(payload: Dictionary) -> void:
 	var restored_provinces: Array = payload.get("provinces", [])
-	if restored_provinces.is_empty() or restored_provinces.size() > 1000:
+	if restored_provinces.is_empty() or (not bool(payload.get("freeplay", false)) and restored_provinces.size() > 1000):
 		return
 	var campaign: Dictionary = payload.get("campaign", {})
 	var upgrades: Array = payload.get("upgrades", [])
 	var permanent_upgrades: Array = payload.get("permanent_upgrades", [])
+	var loading_freeplay: bool = bool(payload.get("freeplay", false))
+	if loading_freeplay:
+		var raw_regions: Variant = payload.get("freeplay_regions", [])
+		if not (raw_regions is Array) or not FreeplayWorld.validate_regions(raw_regions, restored_provinces):
+			if ui_bridge != null:
+				ui_bridge.ui_set_status("Invalid Freeplay geography in saved game.")
+			return
+	# A save may have different expansion geography even with the same seed.
+	if freeplay_enabled or loading_freeplay:
+		_clear_global_background_backdrop()
+	freeplay_enabled = loading_freeplay
+	_freeplay_anchor_cache.clear()
+	_freeplay_pending_expansions.clear()
+	freeplay_regions.clear()
+	if freeplay_enabled:
+		for region_any in payload.get("freeplay_regions", []):
+			if region_any is Dictionary:
+				freeplay_regions.append(region_any.duplicate(true))
+	_freeplay_half_extents = FreeplayWorld.world_half_extents(freeplay_regions)
+	RunConfig.set_mode(RunConfig.MODE_FREEPLAY if freeplay_enabled else RunConfig.MODE_NORMAL)
 	# Generate exactly the original geography before overlaying authoritative state.
 	_prepare_for_campaign_transition()
 	map_seed = int(payload.get("map_seed", map_seed))
@@ -2655,9 +2686,18 @@ func _restore_browser_saved_game(payload: Dictionary) -> void:
 	_economy_initialized_turn = turn_number
 	_campaign_level_boss_spawn_committed = true
 	LevelConfig.set_runtime_enemy_faction_count(int(campaign.get("enemy_factions", LevelConfig.get_runtime_enemy_faction_count())))
+	if freeplay_enabled:
+		# Do not run victory, economy or boss spawning on partial restore state.
+		_freeplay_loading = true
+		_province_persistence.clear()
+		for province_any in restored_provinces:
+			_province_persistence.append(province_any.duplicate(true))
+		province_system.invalidate_persistence_index_cache()
+		set_meta("boss_runtime_state", (payload.get("boss_state", {}) as Dictionary).duplicate(true))
 	if level_flow != null:
 		level_flow._invalidate_grand_map_snapshot()
 		level_flow.generate_grand_map()
+	_freeplay_loading = false
 	_province_persistence.clear()
 	for province_any in restored_provinces:
 		if province_any is Dictionary:
@@ -2758,6 +2798,9 @@ func _start_first_run_tutorial_if_needed() -> void:
 
 
 func _begin_opening_game_flow() -> void:
+	if RunConfig.selected_mode == RunConfig.MODE_FREEPLAY:
+		_begin_freeplay()
+		return
 	# A direct level-testing request must bypass the optional first-run tutorial.
 	var requested_level: int = clampi(int(RunConfig.starting_campaign_level), 1, 10)
 	if requested_level <= 1 and _try_start_opening_gameplay_tutorial():
@@ -2769,6 +2812,134 @@ func _begin_opening_game_flow() -> void:
 		campaign_total_cleared_levels = requested_level - 1
 		_rebuild_campaign_runtime_scalars()
 	_show_campaign_level_mode_prompt("", true)
+
+
+var freeplay_enabled: bool = false
+var freeplay_regions: Array[Dictionary] = []
+var _freeplay_anchor_cache: Dictionary = {}
+var _freeplay_pending_expansions: Array[int] = []
+var _freeplay_half_extents: Vector2 = LevelConfig.GRAND_MAP_HALF_EXTENTS
+var _freeplay_loading: bool = false
+
+
+func _begin_freeplay() -> void:
+	freeplay_enabled = true
+	freeplay_regions.clear()
+	RunConfig.starting_campaign_level = 1
+	campaign_level_progress = 2
+	campaign_total_cleared_levels = 1
+	_rebuild_campaign_runtime_scalars()
+	LevelConfig.set_runtime_debug_balancing(LevelConfig.get_runtime_initial_province_friendly_troops_for_level(2, false), LevelConfig.get_runtime_boss_head_hit_points(), LevelConfig.get_runtime_conquered_province_friendly_troops_for_level(2, false), LevelConfig.get_runtime_campaign_enemy_troop_increase_per_level(), 0, 11, LevelConfig.get_runtime_enemy_faction_count())
+	_freeplay_anchor_cache.clear()
+	_freeplay_pending_expansions.clear()
+	_freeplay_half_extents = LevelConfig.GRAND_MAP_HALF_EXTENTS
+	_clear_global_background_backdrop()
+	_begin_current_campaign_level()
+	if ui_bridge != null:
+		ui_bridge.ui_refresh_header()
+		ui_bridge.ui_set_status("Freeplay — Turn 1. Two bosses arrive on Turn 11.")
+
+
+func freeplay_world_half_extents() -> Vector2:
+	return _freeplay_half_extents
+
+
+func initialize_freeplay_region() -> bool:
+	if not freeplay_regions.is_empty():
+		return true
+	var generated: Dictionary = generator.build_freeplay_candidate(map_seed, _grand_map_generation_level)
+	if not bool(generated.get("accepted", false)):
+		return false
+	var initial: Dictionary = FreeplayWorld.pack_region(generated["layout"], generator, 0, 1)
+	freeplay_regions.append(initial)
+	_freeplay_half_extents = FreeplayWorld.world_half_extents(freeplay_regions)
+	return true
+
+
+func freeplay_can_expand(province_id: int) -> bool:
+	if not freeplay_enabled or _freeplay_pending_expansions.has(province_id):
+		return false
+	if not _freeplay_anchor_cache.has(province_id):
+		_freeplay_anchor_cache[province_id] = FreeplayWorld.anchors(freeplay_regions, province_id)
+	return not _freeplay_anchor_cache[province_id].is_empty()
+
+
+func queue_freeplay_expansion(province_id: int) -> void:
+	if freeplay_enabled and not _freeplay_pending_expansions.has(province_id):
+		_freeplay_pending_expansions.append(province_id)
+
+
+var _freeplay_expansion_diagnostics: Dictionary = {}
+
+
+func _generate_freeplay_expansion(source_id: int) -> Dictionary:
+	var first_id: int = 0
+	for province in _province_persistence:
+		first_id = maxi(first_id, int(province["id"]) + 1)
+	_freeplay_expansion_diagnostics.clear()
+	return FreeplayWorld.find_placement(generator, freeplay_regions, source_id, map_seed, _grand_map_generation_level, turn_number, first_id, _freeplay_expansion_diagnostics)
+
+
+# Called after the economy loop, never while the province array is being iterated.
+func commit_freeplay_expansions() -> Array[String]:
+	var lines: Array[String] = []
+	if not freeplay_enabled or _freeplay_pending_expansions.is_empty():
+		return lines
+	_freeplay_pending_expansions.sort()
+	var pending: Array[int] = _freeplay_pending_expansions.duplicate()
+	_freeplay_pending_expansions.clear()
+	for source_id in pending:
+		var index: int = province_system.find_persistence_index_by_id(source_id)
+		if index < 0:
+			continue
+		var source: Dictionary = _province_persistence[index]
+		var region: Dictionary = {}
+		_freeplay_expansion_diagnostics.clear()
+		if province_system.get_relation_to_player_for_province_state(source) == ProvinceSystemScript.RELATION_SELF:
+			region = _generate_freeplay_expansion(source_id)
+		if region.is_empty():
+			# No valid placement: do not mutate existing geometry or lose the
+			# player's gold. Construction can be attempted at a different site.
+			province_system.remove_typed_building(source, ProvinceSystemScript.BUILDING_EXPANSION, 1)
+			gold_balance += province_system.get_construction_gold_cost({"request_type": "build", "building_type": ProvinceSystemScript.BUILDING_EXPANSION, "tier": 1})
+			if _freeplay_expansion_diagnostics.is_empty():
+				_freeplay_expansion_diagnostics["source_not_owned"] = 1
+			lines.append("Expansion at %s could not find a valid passage; gold refunded. Rejections: %s" % [province_system.get_province_display_name(source_id, source), JSON.stringify(_freeplay_expansion_diagnostics)])
+			continue
+		var entry_id: int = int(region["entry_id"])
+		var source_neighbors: Array[int] = province_system.normalize_neighbor_ids(source.get("neighbors", []))
+		if not source_neighbors.has(entry_id):
+			source_neighbors.append(entry_id)
+			source_neighbors.sort()
+		source["neighbors"] = source_neighbors
+		var source_geometry: Dictionary = FreeplayWorld.find_province(freeplay_regions, source_id)
+		source_geometry["neighbors"] = source_neighbors.duplicate()
+		for definition in region["provinces"]:
+			_province_persistence.append(province_system.make_freeplay_initial_state(definition, int(region["created_turn"])))
+		freeplay_regions.append(region)
+		_freeplay_anchor_cache.clear()
+		_freeplay_half_extents = FreeplayWorld.world_half_extents(freeplay_regions)
+		province_system.invalidate_persistence_index_cache()
+		level_flow._invalidate_grand_map_snapshot()
+		lines.append("Map %d created at %s; two bosses arrive on turn %d." % [freeplay_regions.size(), province_system.get_province_display_name(source_id, source), turn_number + 10])
+	# The cached backdrop updates only when Freeplay geography changes.
+	_ensure_global_background_backdrop()
+	return lines
+
+
+func _resolve_freeplay_boss_arrivals() -> Array[String]:
+	var lines: Array[String] = []
+	if level_flow == null or boss_system == null:
+		return lines
+	for region in freeplay_regions:
+		if bool(region.get("bosses_spawned", false)) or turn_number < int(region.get("created_turn", 1)) + 10:
+			continue
+		var ids: Array = region.get("province_ids", [])
+		var result: Dictionary = level_flow._spawn_live_boss_on_current_map(ids, int(region.get("created_turn", 1)))
+		if bool(result.get("spawned", false)) and int(result.get("boss_count", 0)) == 2:
+			region["bosses_spawned"] = true
+			lines.append(level_flow._build_boss_spawn_status_text(result))
+	return lines
 
 
 func _try_start_opening_gameplay_tutorial() -> bool:
@@ -2999,6 +3170,8 @@ func _clear_global_background_backdrop() -> void:
 		return
 	var existing: Node = parent.get_node_or_null(GLOBAL_BACKGROUND_BACKDROP_NAME)
 	if existing != null and is_instance_valid(existing):
+		# Detach before recreating the named layer in this same frame.
+		parent.remove_child(existing)
 		existing.queue_free()
 	_global_background_backdrop_seed = -1
 
@@ -3007,9 +3180,11 @@ func _ensure_global_background_backdrop() -> void:
 	var parent: Node2D = _get_global_background_backdrop_parent()
 	if parent == null or not is_instance_valid(parent):
 		return
-	if _global_background_backdrop_seed == map_seed:
-		var existing: Node = parent.get_node_or_null(GLOBAL_BACKGROUND_BACKDROP_NAME)
+	if _global_background_backdrop_seed == map_seed and _global_background_backdrop_freeplay == freeplay_enabled:
+		var existing: Node2D = parent.get_node_or_null(GLOBAL_BACKGROUND_BACKDROP_NAME) as Node2D
 		if existing != null and is_instance_valid(existing):
+			if freeplay_enabled:
+				_refresh_freeplay_background(existing)
 			return
 	_clear_global_background_backdrop()
 
@@ -3023,6 +3198,7 @@ func _ensure_global_background_backdrop() -> void:
 	layer.z_index = LevelConfig.VISUAL_LAYER_SAND - 30
 	parent.add_child(layer)
 	_global_background_backdrop_seed = map_seed
+	_global_background_backdrop_freeplay = freeplay_enabled
 
 	var background_rng: RandomNumberGenerator = LevelConfig.make_resort_sand_tile_rng(map_seed, "global_background")
 	var half_extents: Vector2 = LevelConfig.GRAND_MAP_HALF_EXTENTS
@@ -3034,17 +3210,30 @@ func _ensure_global_background_backdrop() -> void:
 		float(background_texture.get_height()) * background_scale
 	)
 
-	_add_global_background_side_mattes(layer, half_extents, background_rendered_size)
-
-	var background_sprite := Sprite2D.new()
-	background_sprite.name = "BackgroundBase"
-	background_sprite.texture = background_texture
-	background_sprite.centered = true
-	background_sprite.position = Vector2.ZERO
-	background_sprite.scale = Vector2.ONE * background_scale
-	background_sprite.z_as_relative = false
-	background_sprite.z_index = LevelConfig.VISUAL_LAYER_SAND - 30
-	layer.add_child(background_sprite)
+	if freeplay_enabled:
+		# One repeated textured quad, regardless of the size of the world.
+		# Anchor UVs at the original centered sprite and never change their
+		# scale as maps are added. Mirrored repeat avoids hard tile seams.
+		var base := Polygon2D.new()
+		base.name = "BackgroundBase"
+		base.texture = background_texture
+		base.texture_repeat = CanvasItem.TEXTURE_REPEAT_MIRROR
+		base.z_as_relative = false
+		base.z_index = LevelConfig.VISUAL_LAYER_SAND - 30
+		layer.add_child(base)
+		layer.set_meta("freeplay_base_scale", background_scale)
+		layer.set_meta("freeplay_rendered_size", background_rendered_size)
+	else:
+		_add_global_background_side_mattes(layer, half_extents, background_rendered_size)
+		var background_sprite := Sprite2D.new()
+		background_sprite.name = "BackgroundBase"
+		background_sprite.texture = background_texture
+		background_sprite.centered = true
+		background_sprite.position = Vector2.ZERO
+		background_sprite.scale = Vector2.ONE * background_scale
+		background_sprite.z_as_relative = false
+		background_sprite.z_index = LevelConfig.VISUAL_LAYER_SAND - 30
+		layer.add_child(background_sprite)
 
 	_add_random_background_sprite_layer(
 		layer,
@@ -3072,6 +3261,65 @@ func _ensure_global_background_backdrop() -> void:
 		LevelConfig.GRAND_MAP_BACKGROUND_ACCENT_OPACITY,
 		LevelConfig.VISUAL_LAYER_SAND - 10
 	)
+	if freeplay_enabled:
+		_refresh_freeplay_background(layer)
+
+
+# Freeplay background geometry is visual only: the base spans the world
+# bounds with camera padding; decorations are generated only for occupied
+# map-sized grid cells. Existing art is never rescaled or randomized.
+func _refresh_freeplay_background(layer: Node2D) -> void:
+	var base: Polygon2D = layer.get_node_or_null("BackgroundBase") as Polygon2D
+	if base == null or base.texture == null:
+		return
+	var world_half: Vector2 = freeplay_world_half_extents()
+	var region_count: int = freeplay_regions.size()
+	if layer.get_meta("freeplay_background_half", Vector2.ZERO) == world_half and int(layer.get_meta("freeplay_background_regions", -1)) == region_count:
+		return
+	var padding: float = maxf(LevelConfig.GRAND_MAP_WALL_SAFETY_BUFFER * 2.0, maxf(world_half.x, world_half.y) * 0.1)
+	var half: Vector2 = world_half + Vector2.ONE * padding
+	var scale_value: float = float(layer.get_meta("freeplay_base_scale", 1.0))
+	var texture_half: Vector2 = base.texture.get_size() * 0.5
+	var corners := PackedVector2Array([Vector2(-half.x,-half.y),Vector2(half.x,-half.y),Vector2(half.x,half.y),Vector2(-half.x,half.y)])
+	var uv := PackedVector2Array()
+	for point in corners:
+		uv.append(point / scale_value + texture_half)
+	base.polygon = corners
+	base.uv = uv
+	var original_half: Vector2 = LevelConfig.GRAND_MAP_HALF_EXTENTS
+	var cell_size: Vector2 = original_half * 2.0
+	var needed: Dictionary = {}
+	for region in freeplay_regions:
+		for coast in region.get("coasts", []):
+			var rect: Rect2 = FreeplayWorld.bounds(coast)
+			var first := Vector2i(floori((rect.position.x + original_half.x) / cell_size.x), floori((rect.position.y + original_half.y) / cell_size.y))
+			var last := Vector2i(floori((rect.end.x + original_half.x) / cell_size.x), floori((rect.end.y + original_half.y) / cell_size.y))
+			for y in range(first.y, last.y + 1):
+				for x in range(first.x, last.x + 1):
+					if x != 0 or y != 0:
+						needed[Vector2i(x,y)] = true
+	var existing_cells: Dictionary = layer.get_meta("freeplay_decor_cells", {})
+	var rendered_size: Vector2 = layer.get_meta("freeplay_rendered_size", cell_size)
+	var medium_textures: Array[Texture2D] = []
+	var accent_textures: Array[Texture2D] = []
+	for cell in needed:
+		if existing_cells.has(cell):
+			continue
+		if medium_textures.is_empty():
+			medium_textures = _load_texture_list(LevelConfig.GRAND_MAP_BACKGROUND_MEDIUM_SPRITE_PATHS)
+		if accent_textures.is_empty():
+			accent_textures = _load_texture_list(LevelConfig.GRAND_MAP_BACKGROUND_ACCENT_SPRITE_PATHS)
+		var decor := Node2D.new()
+		decor.name = "FreeplayDecor_%d_%d" % [cell.x, cell.y]
+		decor.position = Vector2(cell) * cell_size
+		layer.add_child(decor)
+		var rng: RandomNumberGenerator = LevelConfig.make_resort_sand_tile_rng(map_seed, "freeplay_background_%d_%d" % [cell.x,cell.y])
+		_add_random_background_sprite_layer(decor, "BackgroundMedium", medium_textures, rng, original_half, rendered_size, LevelConfig.GRAND_MAP_BACKGROUND_MEDIUM_DENSITY_PER_MAP, LevelConfig.GRAND_MAP_BACKGROUND_MEDIUM_SIZE_RATIO, LevelConfig.GRAND_MAP_BACKGROUND_MEDIUM_SCALE_VARIATION, LevelConfig.GRAND_MAP_BACKGROUND_MEDIUM_OPACITY, LevelConfig.VISUAL_LAYER_SAND - 20)
+		_add_random_background_sprite_layer(decor, "BackgroundAccent", accent_textures, rng, original_half, rendered_size, LevelConfig.GRAND_MAP_BACKGROUND_ACCENT_DENSITY_PER_MAP, LevelConfig.GRAND_MAP_BACKGROUND_ACCENT_SIZE_RATIO, LevelConfig.GRAND_MAP_BACKGROUND_ACCENT_SCALE_VARIATION, LevelConfig.GRAND_MAP_BACKGROUND_ACCENT_OPACITY, LevelConfig.VISUAL_LAYER_SAND - 10)
+		existing_cells[cell] = true
+	layer.set_meta("freeplay_decor_cells", existing_cells)
+	layer.set_meta("freeplay_background_half", world_half)
+	layer.set_meta("freeplay_background_regions", region_count)
 
 
 func _add_global_background_side_mattes(parent: Node2D, half_extents: Vector2, background_rendered_size: Vector2) -> void:
@@ -4034,6 +4282,8 @@ func _on_retry_level_pressed() -> void:
 
 
 func _on_load_seed_requested(new_seed: int) -> void:
+	if freeplay_enabled:
+		return # A single-seed reset cannot represent a growing Freeplay world.
 	if is_paused:
 		return
 
@@ -4505,6 +4755,8 @@ func _count_total_provinces() -> int:
 
 
 func _has_met_campaign_conquest_victory_condition() -> bool:
+	if freeplay_enabled:
+		return false
 	# A fully conquered map still wins. Otherwise the player must control at
 	# least 80% of provinces, and every remaining province must be a rebel.
 	# This single check is shared by normal turns and Skip to End.
@@ -4758,6 +5010,8 @@ func _spawn_bosses_for_current_campaign_level() -> String:
 
 
 func _should_spawn_bosses_for_current_turn(require_grand_map_state: bool = true) -> bool:
+	if freeplay_enabled:
+		return false # Per-region schedule is authoritative.
 	if _campaign_transition_in_progress or _awaiting_campaign_level_mode_choice or _awaiting_pre_level_debug_config_choice:
 		return false
 	if require_grand_map_state:
@@ -4794,6 +5048,8 @@ func _maybe_spawn_bosses_for_current_turn(update_status_text: bool = true) -> vo
 
 
 func _resolve_due_boss_arrivals_at_turn_end() -> Array[String]:
+	if freeplay_enabled:
+		return _resolve_freeplay_boss_arrivals()
 	var status_lines: Array[String] = []
 	if is_opening_gameplay_tutorial_active():
 		return status_lines # No bosses in the standalone teaching scenario.
@@ -4861,8 +5117,9 @@ func _begin_current_campaign_level(summary_text: String = "") -> void:
 		ui_bridge.sync_ui_button_states()
 
 	_campaign_transition_in_progress = false
-	_maybe_show_pre_level_story_cutscene()
-	_maybe_spawn_bosses_for_current_turn(true)
+	if not freeplay_enabled:
+		_maybe_show_pre_level_story_cutscene()
+		_maybe_spawn_bosses_for_current_turn(true)
 
 
 
@@ -5076,6 +5333,8 @@ func _queue_free_ball_after_render_frame(target_ball: Node2D) -> void:
 
 
 func _handle_campaign_map_completion() -> bool:
+	if _freeplay_loading:
+		return false
 	if _skip_to_end_suppress_terminal_resolution:
 		return false
 	var total_provinces: int = _count_total_provinces()
@@ -6124,7 +6383,7 @@ func is_grand_map_auto_engagement_visuals_enabled() -> bool:
 
 
 func can_use_lightweight_grand_map_turn_sync() -> bool:
-	if _grand_map_auto_engagement_visuals_enabled and not _skip_to_end_running:
+	if _grand_map_auto_engagement_visuals_enabled and not _skip_to_end_running and not freeplay_enabled:
 		return false
 	if _campaign_transition_in_progress:
 		return false
