@@ -2,9 +2,11 @@ extends RefCounted
 ## Freeplay region geometry. All coordinates are world-space, and all stored
 ## values are plain Variants (no scene nodes/resources in save data).
 const EPS: float = 0.12
-const MIN_GATE_LENGTH: float = 540.0
+const MIN_GATE_LENGTH: float = 300.0
+const PREFERRED_GATE_LENGTH: float = 540.0
 const MIN_PROVINCES: int = 8
-const MAX_ANCHORS: int = 8
+const MAX_ANCHORS: int = 16
+const CoastGeometry = preload("res://scripts/CoastalOwnershipGeometry.gd")
 
 static func area(poly: PackedVector2Array) -> float:
 	var result: float = 0.0
@@ -19,6 +21,70 @@ static func bounds(poly: PackedVector2Array) -> Rect2:
 	for p in poly:
 		result = result.expand(p)
 	return result
+
+# Classify rings by containment, not winding. Older saves can contain holes
+# with the same winding as the exterior. Preserve every coordinate.
+static func oriented_coasts(loops: Array) -> Array:
+	var result: Array = []
+	for i in range(loops.size()):
+		var poly: PackedVector2Array = loops[i]
+		if poly.size() < 3:
+			continue
+		var depth: int = 0
+		for j in range(loops.size()):
+			if i == j:
+				continue
+			var other: PackedVector2Array = loops[j]
+			if absf(area(other)) > absf(area(poly)) and Geometry2D.is_point_in_polygon(poly[0], other):
+				depth += 1
+		var ring: PackedVector2Array = positive(poly)
+		if depth % 2 == 1:
+			ring.reverse()
+		result.append(ring)
+	return result
+
+static func net_area(loops: Array) -> float:
+	var total: float = 0.0
+	for ring in loops:
+		total += area(ring)
+	return total
+
+# Crop a connected exterior and preserve any surviving holes. A hole that
+# intersects the cut becomes a notch; an enclosed hole remains a separate
+# directed ring. Reject disconnected land, rather than moving its pieces.
+static func crop_coasts(loops: Array, cutters: Array) -> Dictionary:
+	var outer := PackedVector2Array()
+	var holes: Array = []
+	for ring in oriented_coasts(loops):
+		if area(ring) > 0.0:
+			if not outer.is_empty():
+				return {"ok": false}
+			outer = ring
+		else:
+			holes.append(ring)
+	if outer.is_empty():
+		return {"ok": false}
+	var cropped: Dictionary = subtract(outer, cutters)
+	if not cropped["ok"] or cropped["parts"].size() != 1:
+		return {"ok": false}
+	outer = cropped["parts"][0]
+	var retained_holes: Array = []
+	for hole in holes:
+		var remaining: float = 0.0
+		for piece in Geometry2D.intersect_polygons(outer, hole):
+			remaining += absf(area(piece))
+		if remaining < 0.01:
+			continue
+		if absf(remaining - absf(area(hole))) < maxf(0.1, remaining * 0.00001):
+			retained_holes.append(hole)
+			continue
+		var notch: Dictionary = subtract(outer, [positive(hole)])
+		if not notch["ok"] or notch["parts"].size() != 1:
+			return {"ok": false}
+		outer = notch["parts"][0]
+	var result: Array = [outer]
+	result.append_array(retained_holes)
+	return {"ok": true, "coasts": result}
 
 static func translated(poly: PackedVector2Array, offset: Vector2) -> PackedVector2Array:
 	var result := PackedVector2Array()
@@ -138,25 +204,27 @@ static func anchors(regions: Array, id: int) -> Array:
 	for region in regions:
 		if not region.get("province_ids", []).has(id):
 			continue
-		for coast_any in region.get("coasts", []):
+		for coast_any in oriented_coasts(region.get("coasts", [])):
 			var coast: PackedVector2Array = coast_any
 			if area(coast) <= 0.0:
 				continue # Interior holes are not frontier exterior walls.
 			for i in range(coast.size()):
 				var a: Vector2 = coast[i]
 				var b: Vector2 = coast[(i + 1) % coast.size()]
-				if a.distance_to(b) < 40.0:
+				if a.distance_to(b) < EPS:
 					continue
 				for segment in closed_segments(a, b, gates):
 					var start: Vector2 = segment["a"]
 					var end: Vector2 = segment["b"]
-					var center: Vector2 = (start + end) * 0.5
-					if not province_bounds.has_point(center):
-						continue
 					var direction: Vector2 = (end - start).normalized()
 					var outward := Vector2(direction.y, -direction.x)
-					if point_in_fill(province, center - outward * 12.0):
-						result.append({"center": center, "outward": outward, "length": start.distance_to(end)})
+					var samples: int = maxi(1, ceili(start.distance_to(end) / 120.0))
+					for sample in range(samples):
+						var center: Vector2 = start.lerp(end, (float(sample) + 0.5) / float(samples))
+						if not province_bounds.has_point(center):
+							continue
+						if point_in_fill(province, center - outward * 12.0):
+							result.append({"center": center, "outward": outward, "length": start.distance_to(end)})
 	result.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return float(a["length"]) > float(b["length"]))
 	return result.slice(0, MAX_ANCHORS)
 
@@ -173,7 +241,7 @@ static func pack_region(layout: Dictionary, generator: Object, region_id: int, t
 	var ids: Array[int] = []
 	for province in layout.get("provinces", []):
 		ids.append(int(province["id"]))
-	return {"id": region_id, "seed": int(layout.get("candidate_seed", 1)), "created_turn": turn, "province_ids": ids, "provinces": layout.get("provinces", []).duplicate(true), "coasts": coastlines, "terrain": terrain, "gates": [], "bosses_spawned": false}
+	return {"id": region_id, "seed": int(layout.get("candidate_seed", 1)), "created_turn": turn, "province_ids": ids, "provinces": layout.get("provinces", []).duplicate(true), "coasts": oriented_coasts(coastlines), "terrain": terrain, "gates": [], "bosses_spawned": false}
 
 static func unpack_region(region: Dictionary) -> Dictionary:
 	var templates: Array[Dictionary] = []
@@ -196,7 +264,17 @@ static func clip_mesh(points: PackedVector2Array, cells: Array, offset: Vector2,
 			continue
 		var clipped: Dictionary = subtract(poly, cutters)
 		if not bool(clipped["ok"]):
-			return {"ok": false}
+			# A cutter enclosed in a cell can yield a hole. Fall back to
+			# convex triangle subtraction (no hole rings in fill meshes).
+			var fragments: Array[PackedVector2Array] = CoastGeometry._triangulate_into_convex(poly)
+			for cutter in cutters:
+				if not bounds(poly).intersects(bounds(cutter)):
+					continue
+				var blockers: Array = []
+				for triangle in CoastGeometry._triangulate_into_convex(cutter):
+					blockers.append({"poly": triangle, "bounds": bounds(triangle)})
+				fragments = CoastGeometry._clip_against_blockers(fragments, blockers, bounds(poly))
+			clipped = {"ok": true, "parts": fragments}
 		for piece in clipped["parts"]:
 			var start: int = result_points.size()
 			var indices := PackedInt32Array()
@@ -226,81 +304,118 @@ static func candidate_entry(region: Dictionary, point: Vector2, offset: Vector2)
 			return int(province["id"])
 	return -1
 
-# A candidate must touch only the originating province, through one new
-# province. Multiple/disjoint contact runs are rejected rather than opening
-# accidental passages. Old geometry is never modified by this function.
-static func try_place(candidate: Dictionary, regions: Array, source_id: int, anchor: Dictionary, depth: float, first_id: int) -> Dictionary:
-	if candidate.get("coasts", []).size() != 1:
-		return {}
-	var original: PackedVector2Array = candidate["coasts"][0]
-	if original.size() < 3 or area(original) <= 0.0:
-		return {}
+# A shared coast can include several provinces; only one continuous
+# source/entry pair becomes a gate. Other contacts retain the old wall.
+static func select_gate(contacts: Array, candidate: Dictionary, source: Dictionary, offset: Vector2, old_gates: Array) -> Dictionary:
+	var runs: Array = []
+	for edge in contacts:
+		var normal: Vector2 = edge["outward"]
+		for closed in closed_segments(edge["a"], edge["b"], old_gates):
+			var a: Vector2 = closed["a"]
+			var b: Vector2 = closed["b"]
+			var samples: int = maxi(1, ceili(a.distance_to(b) / 35.0))
+			var run: Dictionary = {}
+			for k in range(samples):
+				var p: Vector2 = a.lerp(b, float(k) / float(samples))
+				var q: Vector2 = a.lerp(b, float(k + 1) / float(samples))
+				var mid: Vector2 = (p + q) * 0.5
+				var entry: int = -1
+				if point_in_fill(source, mid - normal * 12.0):
+					entry = candidate_entry(candidate, mid + normal * 12.0, offset)
+				if entry < 0:
+					if not run.is_empty():
+						runs.append(run)
+						run = {}
+					continue
+				if not run.is_empty() and int(run["entry"]) != entry:
+					runs.append(run)
+					run = {}
+				if run.is_empty():
+					run = {"a": p, "b": q, "entry": entry}
+				else:
+					run["b"] = q
+			if not run.is_empty():
+				runs.append(run)
+	var best: Dictionary = {}
+	var visited: Dictionary = {}
+	for i in range(runs.size()):
+		if visited.has(i):
+			continue
+		var entry: int = int(runs[i]["entry"])
+		var pending: Array[int] = [i]
+		visited[i] = true
+		var gates: Array = []
+		var length: float = 0.0
+		while not pending.is_empty():
+			var idx: int = pending.pop_back()
+			var segment: Dictionary = runs[idx]
+			gates.append({"a": segment["a"], "b": segment["b"]})
+			length += Vector2(segment["a"]).distance_to(segment["b"])
+			for j in range(runs.size()):
+				if visited.has(j) or int(runs[j]["entry"]) != entry:
+					continue
+				var near: bool = false
+				for p in [segment["a"], segment["b"]]:
+					for q in [runs[j]["a"], runs[j]["b"]]:
+						if Vector2(p).distance_to(Vector2(q)) <= EPS * 4.0:
+							near = true
+				if near:
+					visited[j] = true
+					pending.append(j)
+		if length >= MIN_GATE_LENGTH and length > float(best.get("length", 0.0)):
+			best = {"entry": entry, "gates": gates, "length": length}
+	return best
+
+static func reject(diagnostics: Dictionary, reason: String) -> Dictionary:
+	diagnostics[reason] = int(diagnostics.get(reason, 0)) + 1
+	return {}
+
+static func try_place(candidate: Dictionary, regions: Array, source_id: int, anchor: Dictionary, depth: float, first_id: int, diagnostics: Dictionary = {}, lateral: float = 0.0) -> Dictionary:
+	var rings: Array = oriented_coasts(candidate.get("coasts", []))
+	var original := PackedVector2Array()
+	for ring in rings:
+		if area(ring) > 0.0:
+			if not original.is_empty():
+				return reject(diagnostics, "multiple_exteriors")
+			original = ring
+	if original.size() < 3:
+		return reject(diagnostics, "missing_exterior")
 	var outward: Vector2 = anchor["outward"]
 	var support: Vector2 = original[0]
 	for p in original:
 		if p.dot(outward) < support.dot(outward):
 			support = p
-	var offset: Vector2 = Vector2(anchor["center"]) - outward * depth - support
+	var offset: Vector2 = Vector2(anchor["center"]) - outward * depth - support + Vector2(-outward.y, outward.x) * lateral
 	var shifted: PackedVector2Array = translated(original, offset)
+	var shifted_rings: Array = []
+	for ring in rings:
+		shifted_rings.append(translated(ring, offset))
 	var candidate_bounds: Rect2 = bounds(shifted)
 	var cutters: Array = []
 	for region in regions:
-		for coast_any in region.get("coasts", []):
-			var coast: PackedVector2Array = coast_any
-			if area(coast) > 0.0 and candidate_bounds.grow(EPS).intersects(bounds(coast)):
-				cutters.append(coast)
-	var difference: Dictionary = subtract(shifted, cutters)
-	if not bool(difference["ok"]) or difference["parts"].size() != 1:
-		return {}
-	var coast: PackedVector2Array = difference["parts"][0]
-	if absf(area(coast)) < absf(area(original)) * 0.35:
-		return {}
+		# Enclosed holes in established regions are reserved geography, not
+		# expansion sites. Never create new land inside those holes.
+		for coast_any in oriented_coasts(region.get("coasts", [])):
+			var old_coast: PackedVector2Array = coast_any
+			if area(old_coast) > 0.0 and candidate_bounds.grow(EPS).intersects(bounds(old_coast)):
+				cutters.append(old_coast)
+	var difference: Dictionary = crop_coasts(shifted_rings, cutters)
+	if not bool(difference["ok"]):
+		return reject(diagnostics, "disconnected_or_invalid_crop")
+	var cropped_rings: Array = difference["coasts"]
+	var coast: PackedVector2Array = cropped_rings[0]
+	var land_area: float = net_area(cropped_rings)
+	if land_area < net_area(rings) * 0.35:
+		return reject(diagnostics, "insufficient_land")
 	var source: Dictionary = find_province(regions, source_id)
-	var gates: Array = []
-	var gate_length: float = 0.0
-	var entry_id: int = -1
+	var contacts: Array = []
 	for cutter in cutters:
-		for edge in shared_edges(coast, cutter):
-			var a: Vector2 = edge["a"]
-			var b: Vector2 = edge["b"]
-			var normal: Vector2 = edge["outward"]
-			var length: float = a.distance_to(b)
-			var samples: int = maxi(2, ceili(length / 75.0))
-			for s in range(samples):
-				var point: Vector2 = a.lerp(b, (float(s) + 0.5) / float(samples))
-				if not point_in_fill(source, point - normal * 12.0):
-					return {}
-				var entry: int = candidate_entry(candidate, point + normal * 12.0, offset)
-				if entry < 0 or (entry_id >= 0 and entry != entry_id):
-					return {}
-				entry_id = entry
-			gates.append({"a": a, "b": b})
-			gate_length += length
-	if gate_length < MIN_GATE_LENGTH or entry_id < 0:
-		return {}
-	# One connected seam, not separate openings on opposite sides of a province.
-	var reached: Dictionary = {0: true}
-	var frontier: Array[int] = [0]
-	while not frontier.is_empty():
-		var idx: int = frontier.pop_back()
-		for j in range(gates.size()):
-			if reached.has(j):
-				continue
-			var near: bool = false
-			for pa in [gates[idx]["a"], gates[idx]["b"]]:
-				for pb in [gates[j]["a"], gates[j]["b"]]:
-					if Vector2(pa).distance_to(Vector2(pb)) < EPS * 4.0:
-						near = true
-			if near:
-				reached[j] = true
-				frontier.append(j)
-	if reached.size() != gates.size():
-		return {}
-	# An existing opening must never be reused.
-	for old_gate in all_gates(regions):
-		for gate in gates:
-			if overlap_interval(gate["a"], gate["b"], old_gate["a"], old_gate["b"]).x >= 0.0:
-				return {}
+		contacts.append_array(shared_edges(coast, cutter))
+	var passage: Dictionary = select_gate(contacts, candidate, source, offset, all_gates(regions))
+	if passage.is_empty():
+		return reject(diagnostics, "no_continuous_source_entry_gate")
+	var gates: Array = passage["gates"]
+	var entry_id: int = int(passage["entry"])
 	var kept: Array[Dictionary] = []
 	var remap: Dictionary = {}
 	var total_fill: float = 0.0
@@ -310,21 +425,21 @@ static func try_place(candidate: Dictionary, regions: Array, source_id: int, anc
 		var raw_poly: PackedVector2Array = province["polygon"]
 		var polygon_result: Dictionary = subtract(translated(raw_poly, offset), cutters)
 		if not bool(polygon_result["ok"]) or polygon_result["parts"].size() > 1:
-			return {}
+			return reject(diagnostics, "split_province_polygon")
 		var canonical_points: PackedVector2Array = province.get("canonical_mesh_points", PackedVector2Array())
 		var canonical_cells: Array = province.get("canonical_mesh_polygons", [])
 		var coastal_points: PackedVector2Array = province.get("coastal_fill_points", canonical_points)
 		var coastal_cells: Array = province.get("coastal_fill_polygons", canonical_cells)
 		var coastal: Dictionary = clip_mesh(coastal_points, coastal_cells, offset, cutters)
 		if not bool(coastal["ok"]):
-			return {}
+			return reject(diagnostics, "coastal_mesh_crop")
 		if float(coastal["area"]) < 0.01:
 			continue
 		if polygon_result["parts"].is_empty():
-			return {}
+			return reject(diagnostics, "missing_province_polygon")
 		var canonical: Dictionary = clip_mesh(canonical_points, canonical_cells, offset, cutters)
 		if not bool(canonical["ok"]) or canonical["cells"].is_empty():
-			return {}
+			return reject(diagnostics, "missing_canonical_mesh")
 		province["polygon"] = polygon_result["parts"][0]
 		province["canonical_mesh_points"] = canonical["points"]
 		province["canonical_mesh_polygons"] = canonical["cells"]
@@ -335,11 +450,12 @@ static func try_place(candidate: Dictionary, regions: Array, source_id: int, anc
 		province["id"] = remap[local_id]
 		kept.append(province)
 	if kept.size() < MIN_PROVINCES or not remap.has(entry_id):
-		return {}
-	# Ownership fill should cover exactly the accepted land domain; allow only
-	# a small numeric tolerance for polygon clipping and mesh triangulation.
-	if absf(total_fill - absf(area(coast))) > maxf(20.0, absf(area(coast)) * 0.0075):
-		return {}
+		return reject(diagnostics, "insufficient_provinces_or_missing_entry")
+	# The ordinary coastal meshes exclude wall rectangles and disputed
+	# shoreline cells; their area is not identical to the coastline polygon.
+	# Permit that existing deficit, but reject material overfill or large gaps.
+	if total_fill > land_area * 1.015 or total_fill < land_area * 0.90:
+		return reject(diagnostics, "fill_coverage")
 	var by_id: Dictionary = {}
 	for province in kept:
 		by_id[int(province["id"])] = province
@@ -361,7 +477,7 @@ static func try_place(candidate: Dictionary, regions: Array, source_id: int, anc
 				connected[neighbor] = true
 				pending.append(neighbor)
 	if connected.size() != kept.size():
-		return {}
+		return reject(diagnostics, "disconnected_province_graph")
 	var has_enemy: bool = false
 	for province in kept:
 		if String(province["type"]) == LevelConfig.PROVINCE_TYPE_FRIENDLY:
@@ -373,7 +489,7 @@ static func try_place(candidate: Dictionary, regions: Array, source_id: int, anc
 			has_enemy = true
 			province["faction_id"] = 10000 + int(candidate["id"]) * 64 + int(province["faction_id"])
 	if not has_enemy:
-		return {}
+		return reject(diagnostics, "no_enemy_province")
 	by_id[entry_global]["neighbors"].append(source_id)
 	var terrain: Array = []
 	# Keep complete terrain components only when their conservative footprint
@@ -391,7 +507,13 @@ static func try_place(candidate: Dictionary, regions: Array, source_id: int, anc
 			var footprint := PackedVector2Array([center + Vector2(-radius, -radius), center + Vector2(radius, -radius), center + Vector2(radius, radius), center + Vector2(-radius, radius)])
 			var intersection: Array[PackedVector2Array] = Geometry2D.intersect_polygons(footprint, coast)
 			if intersection.size() == 1 and absf(area(intersection[0])) >= absf(area(footprint)) - 0.5:
-				components.append(component)
+				var hits_hole: bool = false
+				for i in range(1, cropped_rings.size()):
+					for piece in Geometry2D.intersect_polygons(footprint, cropped_rings[i]):
+						if absf(area(piece)) > 0.5:
+							hits_hole = true
+				if not hits_hole:
+					components.append(component)
 		if not components.is_empty():
 			item["origin"] = origin
 			item["components"] = components
@@ -399,7 +521,7 @@ static func try_place(candidate: Dictionary, regions: Array, source_id: int, anc
 	var ids: Array[int] = []
 	for province in kept:
 		ids.append(int(province["id"]))
-	return {"id": candidate["id"], "seed": candidate["seed"], "created_turn": candidate["created_turn"], "province_ids": ids, "provinces": kept, "coasts": [coast], "terrain": terrain, "gates": gates, "source_id": source_id, "entry_id": entry_global, "bosses_spawned": false}
+	return {"id": candidate["id"], "seed": candidate["seed"], "created_turn": candidate["created_turn"], "province_ids": ids, "provinces": kept, "coasts": cropped_rings, "terrain": terrain, "gates": gates, "contacts": contacts, "gate_length": passage["length"], "source_id": source_id, "entry_id": entry_global, "bosses_spawned": false}
 
 static func world_half_extents(regions: Array) -> Vector2:
 	var half: Vector2 = LevelConfig.GRAND_MAP_HALF_EXTENTS
