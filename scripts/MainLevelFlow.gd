@@ -1332,10 +1332,14 @@ func _instantiate_freeplay_world() -> void:
 	var color: Color = ProjectSettings.get_setting("rendering/environment/defaults/default_clear_color", Color(0.96, 0.82, 0.55, 1.0))
 	var gates: Array = FreeplayWorld.all_gates(_main.freeplay_regions)
 	for region in _main.freeplay_regions:
-		for coast_any in region.get("coasts", []):
+		# Shared but closed contacts are already walled by the older map.
+		# Do not create a second wall projecting into that older map's fill.
+		var skipped: Array = gates.duplicate()
+		skipped.append_array(region.get("contacts", []))
+		for coast_any in FreeplayWorld.oriented_coasts(region.get("coasts", [])):
 			var coast: PackedVector2Array = coast_any
 			for i in range(coast.size()):
-				for segment in FreeplayWorld.closed_segments(coast[i], coast[(i + 1) % coast.size()], gates):
+				for segment in FreeplayWorld.closed_segments(coast[i], coast[(i + 1) % coast.size()], skipped):
 					_main.generator._spawn_outer_barrier_segment(barrier_root, segment["a"], segment["b"], 96.0, color)
 
 
