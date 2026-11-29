@@ -2533,11 +2533,9 @@ func _browser_save_is_available() -> bool:
 
 
 func _build_browser_save_payload() -> Dictionary:
-	return {
+	var payload: Dictionary = {
 		"format": "SunnySlopesGame",
-		"version": 4 if freeplay_enabled else 3,
-		"freeplay": freeplay_enabled,
-		"freeplay_regions": freeplay_regions.duplicate(true),
+		"version": 3,
 		"wind_control_decrease": wind_control_decrease_mode,
 		"map_seed": map_seed,
 		"level_index": level_index,
@@ -2573,6 +2571,12 @@ func _build_browser_save_payload() -> Dictionary:
 		"upgrades": [bigger_count, heavier_count, poison_count, forcefield_count, magnet_count],
 		"permanent_upgrades": [permanent_bigger_count, permanent_heavier_count, permanent_poison_count, permanent_forcefield_count, permanent_magnet_count]
 	}
+
+	if freeplay_enabled:
+		payload["version"] = 4
+		payload["freeplay"] = true
+		payload["freeplay_regions"] = freeplay_regions.duplicate(true)
+	return payload
 
 
 func _download_browser_save() -> void:
