@@ -219,6 +219,52 @@ static func closed_segments(a: Vector2, b: Vector2, gates: Array) -> Array:
 		result.append({"a": a.lerp(b, cursor), "b": b})
 	return result
 
+# Ordinary walls overlap their endpoints by 72 units to seal corners.
+# Do not extend a wall into an explicitly opened gate, however small.
+# Freeplay alone uses these gate-aware ends; campaign walls are untouched.
+static func wall_spec(a: Vector2, b: Vector2, gates: Array) -> Dictionary:
+	var delta: Vector2 = b - a
+	var length: float = delta.length()
+	if length <= EPS:
+		return {}
+	var direction: Vector2 = delta / length
+	var outward := Vector2(direction.y, -direction.x)
+	var start_pad: float = WALL_THICKNESS * 0.75
+	var end_pad: float = start_pad
+	for gate in gates:
+		for endpoint in [gate["a"], gate["b"]]:
+			if a.distance_to(endpoint) <= EPS * 2.0:
+				start_pad = 0.0
+			if b.distance_to(endpoint) <= EPS * 2.0:
+				end_pad = 0.0
+	var start: Vector2 = a - direction * start_pad
+	var finish: Vector2 = b + direction * end_pad
+	var center: Vector2 = (start + finish) * 0.5 + outward * WALL_THICKNESS * 0.5
+	return {"center": center, "direction": direction, "size": Vector2(length + start_pad + end_pad, WALL_THICKNESS),
+		"polygon": PackedVector2Array([start, finish, finish + outward * WALL_THICKNESS, start + outward * WALL_THICKNESS])}
+
+static func spawn_wall(parent: Node2D, a: Vector2, b: Vector2, gates: Array, color: Color) -> void:
+	var spec: Dictionary = wall_spec(a, b, gates)
+	if spec.is_empty():
+		return
+	var body := StaticBody2D.new()
+	body.collision_layer = LevelConfig.MASK_WALLS
+	body.collision_mask = LevelConfig.MASK_BALL | LevelConfig.MASK_PINS
+	body.set_meta("is_grand_map_outer_barrier", true)
+	body.position = spec["center"]
+	body.rotation = Vector2(spec["direction"]).angle()
+	var collision := CollisionShape2D.new()
+	var rect := RectangleShape2D.new()
+	rect.size = spec["size"]
+	collision.shape = rect
+	body.add_child(collision)
+	var half: Vector2 = Vector2(spec["size"]) * 0.5
+	var fill := Polygon2D.new()
+	fill.polygon = PackedVector2Array([Vector2(-half.x,-half.y),Vector2(half.x,-half.y),Vector2(half.x,half.y),Vector2(-half.x,half.y)])
+	fill.color = color
+	body.add_child(fill)
+	parent.add_child(body)
+
 static func all_gates(regions: Array) -> Array:
 	var result: Array = []
 	for region in regions:
@@ -584,8 +630,10 @@ static func passage_clearance(regions: Array, region: Dictionary) -> Dictionary:
 				if not bounds(PackedVector2Array([a,b])).grow(180.0).intersects(gate_bounds):
 					continue
 				for closed in closed_segments(a, b, skipped):
-					var wall: PackedVector2Array = CoastGeometry._wall_rectangle(closed["a"], closed["b"], WALL_THICKNESS)
-					walls.append({"poly": wall, "bounds": bounds(wall)})
+					var spec: Dictionary = wall_spec(closed["a"], closed["b"], all_openings)
+					if not spec.is_empty():
+						var wall: PackedVector2Array = spec["polygon"]
+						walls.append({"poly": wall, "bounds": bounds(wall)})
 		for terrain in item.get("terrain", []):
 			var scale_value: float = float(terrain["scale"])
 			for component in terrain.get("components", []):
@@ -724,9 +772,13 @@ static func try_place(candidate: Dictionary, regions: Array, source_id: int, anc
 	if crop_options.size() > 1:
 		retained = coast
 	var fill_cutters: Array = cutters.duplicate()
+	var world_gates: Array = all_gates(regions)
+	world_gates.append_array(gates)
 	for contact in contacts:
-		for closed in closed_segments(contact["a"], contact["b"], gates):
-			fill_cutters.append(CoastGeometry._wall_rectangle(closed["a"], closed["b"], WALL_THICKNESS))
+		for closed in closed_segments(contact["a"], contact["b"], world_gates):
+			var spec: Dictionary = wall_spec(closed["a"], closed["b"], world_gates)
+			if not spec.is_empty():
+				fill_cutters.append(spec["polygon"])
 	var kept: Array[Dictionary] = []
 	var remap: Dictionary = {}
 	var total_fill: float = 0.0
