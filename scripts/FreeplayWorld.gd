@@ -628,8 +628,8 @@ static func try_place(candidate: Dictionary, regions: Array, source_id: int, anc
 	for old in old_exteriors:
 		if candidate_bounds.grow(EPS).intersects(old["bounds"]):
 			cutters.append(old["poly"])
-	var components: Array = crop_components(shifted_rings, cutters)
-	if components.is_empty():
+	var crop_options: Array = crop_components(shifted_rings, cutters)
+	if crop_options.is_empty():
 		return reject(diagnostics, "invalid_or_empty_crop")
 	var source: Dictionary = find_province(regions, source_id)
 	var blocked: Array = prepared.get("blocked", blocked_frontiers(regions))
@@ -638,7 +638,7 @@ static func try_place(candidate: Dictionary, regions: Array, source_id: int, anc
 	var land_area: float = 0.0
 	var contacts: Array = []
 	var passage: Dictionary = {}
-	for component in components:
+	for component in crop_options:
 		var component_area: float = net_area(component)
 		if component_area < net_area(rings) * 0.35:
 			continue
@@ -663,7 +663,7 @@ static func try_place(candidate: Dictionary, regions: Array, source_id: int, anc
 	var retained := PackedVector2Array()
 	# Restrict every new mesh to the selected component if other land was
 	# discarded. Original interior meshes stay unchanged otherwise.
-	if components.size() > 1:
+	if crop_options.size() > 1:
 		retained = coast
 	var fill_cutters: Array = cutters.duplicate()
 	for contact in contacts:
